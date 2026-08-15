@@ -6,8 +6,9 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from .schemas import TranscodeStatusResponse, MessageResponse
-from ..core import get_task_manager, TaskStatus
+from ..core import get_task_manager, TaskStatus, get_logger
 
+logger = get_logger('transcode_api')
 
 router = APIRouter(prefix="/transcode", tags=["transcode"])
 
@@ -25,6 +26,7 @@ async def start_transcode(video_id: str, body: StartTranscodeRequest = StartTran
     - 如果正在转码，返回当前进度
     - 如果还没转，加入转码队列开始转码
     """
+    logger.info(f"开始转码: {video_id}, format={body.output_format}")
     task_manager = get_task_manager()
     task = task_manager.get_task(video_id)
 
@@ -82,6 +84,7 @@ async def get_transcode_status(video_id: str):
 @router.post("/{video_id}/cancel", response_model=MessageResponse)
 async def cancel_transcode(video_id: str):
     """取消正在进行的转码（保留视频原文件）"""
+    logger.info(f"取消转码: {video_id}")
     task_manager = get_task_manager()
     task = task_manager.get_task(video_id)
 
@@ -90,5 +93,6 @@ async def cancel_transcode(video_id: str):
 
     if task.status in [TaskStatus.TRANSCODING, TaskStatus.PREPARING]:
         task_manager.converter.cancel(video_id)
+        logger.info(f"转码已取消: {video_id}")
 
     return MessageResponse(message="Transcode cancelled")

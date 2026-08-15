@@ -16,6 +16,10 @@ from datetime import datetime
 
 from .detector import VideoDetector
 from .converter import VideoConverter
+from .logger import get_logger
+from .context import get_trace_id, set_trace_id
+
+logger = get_logger('task_manager')
 
 
 class TaskStatus(str, Enum):
@@ -51,6 +55,7 @@ class Task:
     mp4_ready: bool = False              # MP4 是否已就绪
     output_format: str = 'hls'           # 当前/上次转码格式: hls / mp4
     default_start_time: float = 0.0      # 默认播放起始时间（秒）
+    trace_id: Optional[str] = None       # 创建时的 trace_id，用于后台线程日志
 
     def to_dict(self) -> dict:
         """转换为字典"""
@@ -104,6 +109,9 @@ class TaskManager:
         - 状态: UPLOADED（不自动转码）
         """
         task_id = str(uuid.uuid4())
+        trace_id = get_trace_id()
+
+        logger.info(f"创建上传任务: {filename}, size={len(file_content)} bytes, task_id={task_id}")
 
         # 保存上传的文件
         original_path = self.upload_dir / f"{task_id}_{filename}"
@@ -113,7 +121,8 @@ class TaskManager:
         task = Task(
             id=task_id,
             filename=filename,
-            original_path=str(original_path)
+            original_path=str(original_path),
+            trace_id=trace_id,
         )
 
         with self._lock:
@@ -122,12 +131,21 @@ class TaskManager:
 
         # 后台线程执行：检测元数据 + 生成封面
         threading.Thread(
-            target=self._prepare_task,
-            args=(task_id,),
+            target=self._run_with_trace,
+            args=(trace_id, self._prepare_task, task_id),
             daemon=True
         ).start()
 
+        logger.info(f"上传任务已创建: {task_id}")
         return task
+
+    def _run_with_trace(self, trace_id: str, func, *args, **kwargs):
+        """在后台线程中设置 trace_id 后执行函数"""
+        set_trace_id(trace_id)
+        try:
+            func(*args, **kwargs)
+        except Exception as e:
+            logger.exception(f"后台任务异常: {e}")
 
     def create_task_from_url(self, url: str, filename: Optional[str] = None) -> Task:
         """
@@ -153,6 +171,9 @@ class TaskManager:
             except Exception:
                 filename = 'video'
 
+        trace_id = get_trace_id()
+        logger.info(f"创建 URL 导入任务: {url}, filename={filename}, task_id={task_id}")
+
         # original_path 存签名后的 URL（FFmpeg 实际读取用）
         # source_url 存原始 URL（用于展示）
         task = Task(
@@ -161,7 +182,8 @@ class TaskManager:
             original_path=signed_url,
             source_type='url',
             source_url=url,
-            status_message="正在检测视频信息..."
+            status_message="正在检测视频信息...",
+            trace_id=trace_id,
         )
 
         with self._lock:
@@ -170,11 +192,12 @@ class TaskManager:
 
         # 后台线程执行：检测元数据 + 生成封面
         threading.Thread(
-            target=self._prepare_task,
-            args=(task_id,),
+            target=self._run_with_trace,
+            args=(trace_id, self._prepare_task, task_id),
             daemon=True
         ).start()
 
+        logger.info(f"URL 导入任务已创建: {task_id}")
         return task
 
     def _prepare_task(self, task_id: str):
@@ -236,12 +259,16 @@ class TaskManager:
                     pass
 
         except Exception as e:
+            logger.error(f"任务准备失败: {task_id}, {e}")
             self._update_task(
                 task_id,
                 status=TaskStatus.ERROR,
                 status_message="准备失败",
                 error_message=str(e)
             )
+            return
+
+        logger.info(f"视频检测+封面生成完成: {task_id}, duration={task.video_info.get('duration', 0)}s")
 
     def start_transcode(self, task_id: str, output_format: str = 'hls') -> Task:
         """
@@ -261,17 +288,21 @@ class TaskManager:
 
             # 对应格式已就绪，直接返回
             if output_format == 'hls' and task.hls_ready:
+                logger.debug(f"转码已就绪，跳过: {task_id}, format={output_format}")
                 return task
             if output_format == 'mp4' and task.mp4_ready:
+                logger.debug(f"转码已就绪，跳过: {task_id}, format={output_format}")
                 return task
 
             # 正在转码或排队中，直接返回
             if task.status in [TaskStatus.TRANSCODING, TaskStatus.PREPARING]:
+                logger.debug(f"转码进行中，跳过: {task_id}, format={output_format}")
                 return task
 
             # 加入转码队列
             if task_id not in self.transcode_queue:
                 self.transcode_queue.append(task_id)
+                logger.info(f"加入转码队列: {task_id}, format={output_format}, queue_size={len(self.transcode_queue)}")
 
             self._update_task_locked(
                 task,
@@ -299,13 +330,16 @@ class TaskManager:
 
     def delete_task(self, task_id: str) -> bool:
         """删除任务（清理所有相关文件）"""
+        logger.info(f"删除任务: {task_id}")
         with self._lock:
             task = self.tasks.get(task_id)
             if not task:
+                logger.warning(f"删除任务失败: 任务不存在 {task_id}")
                 return False
 
             # 取消正在进行的转码
             if task.status in [TaskStatus.TRANSCODING, TaskStatus.PREPARING]:
+                logger.info(f"取消正在进行的转码: {task_id}")
                 self.converter.cancel(task_id)
                 task.status = TaskStatus.CANCELLED
                 task.status_message = "已取消"
@@ -383,12 +417,17 @@ class TaskManager:
         """工作线程主循环 - 处理 HLS 转码队列"""
         while self._running:
             task_id = None
+            task = None
 
             with self._lock:
                 if self.transcode_queue:
                     task_id = self.transcode_queue.pop(0)
+                    task = self.tasks.get(task_id)
 
-            if task_id:
+            if task_id and task:
+                # 用 task 中保存的 trace_id（可能是创建时的，也可能是上次操作的）
+                trace_id = task.trace_id or get_trace_id()
+                set_trace_id(trace_id)
                 self._process_transcode(task_id)
             else:
                 time.sleep(0.5)
@@ -453,6 +492,7 @@ class TaskManager:
             )
 
             if result['success']:
+                logger.info(f"HLS 转码完成: {task_id}")
                 self._update_task(
                     task_id,
                     status=TaskStatus.READY,
@@ -469,6 +509,7 @@ class TaskManager:
                         pass
             else:
                 err_msg = result.get('error_message') or f"FFmpeg 返回码: {result['returncode']}"
+                logger.error(f"HLS 转码失败: {task_id}, {err_msg}")
                 self._update_task(
                     task_id,
                     status=TaskStatus.ERROR,
@@ -477,6 +518,7 @@ class TaskManager:
                 )
 
         except Exception as e:
+            logger.exception(f"HLS 转码异常: {task_id}, {e}")
             self._update_task(
                 task_id,
                 status=TaskStatus.ERROR,
@@ -533,6 +575,7 @@ class TaskManager:
             )
 
             if result['success']:
+                logger.info(f"MP4 转码完成: {task_id}")
                 self._update_task(
                     task_id,
                     status=TaskStatus.READY,
@@ -549,6 +592,7 @@ class TaskManager:
                         pass
             else:
                 err_msg = result.get('error_message') or f"FFmpeg 返回码: {result['returncode']}"
+                logger.error(f"MP4 转码失败: {task_id}, {err_msg}")
                 self._update_task(
                     task_id,
                     status=TaskStatus.ERROR,
@@ -557,6 +601,7 @@ class TaskManager:
                 )
 
         except Exception as e:
+            logger.exception(f"MP4 转码异常: {task_id}, {e}")
             self._update_task(
                 task_id,
                 status=TaskStatus.ERROR,

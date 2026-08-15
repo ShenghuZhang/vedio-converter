@@ -8,8 +8,9 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import StreamingResponse
 
-from ..core import get_task_manager
+from ..core import get_task_manager, get_logger
 
+logger = get_logger('stream_api')
 
 router = APIRouter(prefix="/videos", tags=["stream"])
 
@@ -86,7 +87,10 @@ async def stream_video(
     task_manager = get_task_manager()
 
     copy = _can_copy(task)
+    mode = 'copy' if copy else 'reencode'
     stream_id = f"stream-{video_id}-{uuid.uuid4().hex[:8]}"
+
+    logger.info(f"实时流请求: {video_id}, start={start}s, mode={mode}, stream_id={stream_id}")
 
     headers = {
         'X-Transcode-Mode': 'copy' if copy else 'reencode',

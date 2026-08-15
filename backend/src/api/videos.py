@@ -14,10 +14,11 @@ from .schemas import (
     ImportUrlRequest,
     UpdateDefaultStartTimeRequest,
 )
-from ..core import get_task_manager
+from ..core import get_task_manager, get_logger
 from ..db import get_db
 from ..services.video_service import VideoService
 
+logger = get_logger('videos_api')
 
 router = APIRouter(prefix="/videos", tags=["videos"])
 
@@ -108,6 +109,8 @@ async def upload_video(file: UploadFile = File(...), db: Session = Depends(get_d
     if not content:
         raise HTTPException(status_code=400, detail="Empty file")
 
+    logger.info(f"上传请求: filename={file.filename}, size={len(content)} bytes")
+
     task_manager = get_task_manager()
     task = task_manager.create_task(file.filename, content)
 
@@ -115,6 +118,7 @@ async def upload_video(file: UploadFile = File(...), db: Session = Depends(get_d
     service = VideoService(db)
     service.create_from_file(task.id, task.filename, task.original_path)
 
+    logger.info(f"上传成功: task_id={task.id}")
     return video_to_response(task)
 
 
@@ -138,6 +142,8 @@ async def import_video_from_url(body: ImportUrlRequest, db: Session = Depends(ge
             detail="URL must start with http://, https://, or oss://"
         )
 
+    logger.info(f"URL 导入请求: url={url}")
+
     task_manager = get_task_manager()
     task = task_manager.create_task_from_url(url)
 
@@ -145,6 +151,7 @@ async def import_video_from_url(body: ImportUrlRequest, db: Session = Depends(ge
     service = VideoService(db)
     service.create_from_url(task.id, task.filename, task.source_url or url, task.original_path)
 
+    logger.info(f"URL 导入成功: task_id={task.id}")
     return video_to_response(task)
 
 
@@ -192,6 +199,7 @@ async def get_video(video_id: str, db: Session = Depends(get_db)):
 @router.delete("/{video_id}", response_model=MessageResponse)
 async def delete_video(video_id: str, db: Session = Depends(get_db)):
     """删除视频（清理 DB 记录 + 所有相关文件）"""
+    logger.info(f"删除视频: {video_id}")
     service = VideoService(db)
     task_manager = get_task_manager()
 
@@ -201,8 +209,10 @@ async def delete_video(video_id: str, db: Session = Depends(get_db)):
     task_deleted = task_manager.delete_task(video_id)
 
     if not db_deleted and not task_deleted:
+        logger.warning(f"删除失败: 视频不存在 {video_id}")
         raise HTTPException(status_code=404, detail="Video not found")
 
+    logger.info(f"删除成功: {video_id}")
     return MessageResponse(message="Video deleted")
 
 
@@ -213,6 +223,7 @@ async def update_default_start_time(
     db: Session = Depends(get_db),
 ):
     """更新视频的默认播放起始时间"""
+    logger.info(f"设置默认起始时间: {video_id}, start_time={body.start_time}")
     service = VideoService(db)
     task_manager = get_task_manager()
 
@@ -227,6 +238,7 @@ async def update_default_start_time(
         service._sync_db_to_task(db_video, reset_status=True)
         task = task_manager.get_task(video_id)
 
+    logger.info(f"默认起始时间设置成功: {video_id}, start_time={body.start_time}")
     return video_to_response(task, db_video)
 
 
