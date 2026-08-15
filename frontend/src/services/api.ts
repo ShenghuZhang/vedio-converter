@@ -66,6 +66,22 @@ class ApiClient {
     return response.json();
   }
 
+  /** 设置视频默认播放起始时间 */
+  async setDefaultStartTime(videoId: string, startTime: number): Promise<Video> {
+    const response = await fetch(`${this.baseUrl}/videos/${videoId}/default-start-time`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ start_time: startTime }),
+    });
+
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      throw new Error(data.detail || 'Failed to update start time');
+    }
+
+    return response.json();
+  }
+
   /** 获取视频列表 */
   async getVideos(): Promise<VideoListResponse> {
     const response = await fetch(`${this.baseUrl}/videos`);

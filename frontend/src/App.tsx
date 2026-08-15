@@ -184,6 +184,20 @@ function App() {
     handleStartTranscode();
   };
 
+  const handleSetDefaultStartTime = async (time: number) => {
+    if (!selectedVideo) return;
+    try {
+      const updated = await api.setDefaultStartTime(selectedVideo.id, time);
+      // 更新列表和当前选中的视频
+      setSelectedVideo(updated);
+      setVideos((prev) =>
+        prev.map((v) => (v.id === updated.id ? updated : v))
+      );
+    } catch (err) {
+      setError('设置默认起始时间失败');
+    }
+  };
+
   const handleRefresh = () => {
     fetchHealth();
     fetchVideos();
@@ -267,6 +281,7 @@ function App() {
               onModeChange={setPlaybackMode}
               onStartTranscode={handleStartTranscode}
               onRetry={handleRetry}
+              onSetDefaultStartTime={handleSetDefaultStartTime}
             />
             {/* 当前播放信息 */}
             {selectedVideo && (

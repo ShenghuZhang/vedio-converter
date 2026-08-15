@@ -13,6 +13,7 @@ interface VideoPlayerProps {
   onModeChange: (mode: PlaybackMode) => void;
   onStartTranscode?: () => void;
   onRetry?: () => void;
+  onSetDefaultStartTime?: (time: number) => Promise<void> | void;
 }
 
 function formatTime(seconds: number): string {
@@ -40,13 +41,26 @@ const MODE_OPTIONS: { value: PlaybackMode; label: string; icon: 'cache' | 'bolt'
 ];
 
 
-export function VideoPlayer({ video, playbackMode, onModeChange, onStartTranscode, onRetry }: VideoPlayerProps) {
+export function VideoPlayer({ video, playbackMode, onModeChange, onStartTranscode, onRetry, onSetDefaultStartTime }: VideoPlayerProps) {
   const videoElRef = useRef<HTMLVideoElement>(null);
   const hlsRef = useRef<Hls | null>(null);
   const mseAbortRef = useRef<boolean>(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [seekInput, setSeekInput] = useState('');
   const [playStart, setPlayStart] = useState(0);  // 当前播放起始时间（秒）
+  const [savingDefault, setSavingDefault] = useState(false);
+
+  // 切换视频时，用 default_start_time 作为初始起始时间
+  useEffect(() => {
+    if (video) {
+      setPlayStart(video.default_start_time || 0);
+      if (video.default_start_time > 0) {
+        setSeekInput(formatTime(video.default_start_time));
+      } else {
+        setSeekInput('');
+      }
+    }
+  }, [video?.id]);
 
   // 从指定时间开始播放
   const handleSeekTo = useCallback(() => {
@@ -55,6 +69,19 @@ export function VideoPlayer({ video, playbackMode, onModeChange, onStartTranscod
     // 设置 playStart，由 useEffect 响应变化并重新加载视频
     setPlayStart(seconds);
   }, [seekInput, video]);
+
+  // 设为默认起始时间
+  const handleSetDefault = useCallback(async () => {
+    if (!video || !onSetDefaultStartTime) return;
+    const seconds = parseTimeInput(seekInput);
+    if (seconds < 0) return;
+    setSavingDefault(true);
+    try {
+      await onSetDefaultStartTime(seconds);
+    } finally {
+      setSavingDefault(false);
+    }
+  }, [seekInput, video, onSetDefaultStartTime]);
 
   // ============================================================
   // 模式 ①: HLS 转码缓存 (hls.js)
@@ -409,7 +436,7 @@ export function VideoPlayer({ video, playbackMode, onModeChange, onStartTranscod
         </div>
 
         {/* 跳转播放 */}
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
           <div className="flex items-center gap-1 bg-gray-900 rounded-md px-2 py-1 border border-gray-600">
             <SkipForward className="w-3.5 h-3.5 text-gray-400" />
             <input
@@ -429,10 +456,23 @@ export function VideoPlayer({ video, playbackMode, onModeChange, onStartTranscod
           >
             跳转
           </button>
+          {onSetDefaultStartTime && (
+            <button
+              onClick={handleSetDefault}
+              disabled={!video || savingDefault}
+              className="px-2.5 py-1 bg-gray-700 hover:bg-gray-600 disabled:bg-gray-800 disabled:cursor-not-allowed text-white text-xs rounded-md transition-colors"
+              title="将当前输入的时间设为默认起始时间，下次打开自动从这里开始"
+            >
+              {savingDefault ? '保存中...' : '设为默认起始'}
+            </button>
+          )}
           {playStart > 0 && (
             <span className="text-xs text-gray-400">
               从 {formatTime(playStart)} 开始
             </span>
+          )}
+          {video?.default_start_time > 0 && video.default_start_time === playStart && playStart > 0 && (
+            <span className="text-xs text-green-400">（默认）</span>
           )}
         </div>
       </div>

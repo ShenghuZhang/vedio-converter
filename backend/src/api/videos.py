@@ -3,16 +3,20 @@ Videos API - 用户侧视频接口
 面向播放、浏览、上传、删除
 """
 from pathlib import Path
-from fastapi import APIRouter, UploadFile, File, HTTPException, Request, Query
+from fastapi import APIRouter, UploadFile, File, HTTPException, Request, Query, Depends
 from fastapi.responses import FileResponse
+from sqlalchemy.orm import Session
 
 from .schemas import (
     VideoResponse,
     VideoListResponse,
     MessageResponse,
     ImportUrlRequest,
+    UpdateDefaultStartTimeRequest,
 )
 from ..core import get_task_manager
+from ..db import get_db
+from ..services.video_service import VideoService
 
 
 router = APIRouter(prefix="/videos", tags=["videos"])
@@ -26,8 +30,12 @@ def _safe_exists(path: str) -> bool:
         return False
 
 
-def video_to_response(task) -> VideoResponse:
-    """将内部任务对象转换为视频响应模型（用户侧）"""
+def video_to_response(task, db_video=None) -> VideoResponse:
+    """
+    将内存 Task + DB 记录合并为响应模型
+    - task 提供动态状态（status/progress/error_message）
+    - db_video 提供持久化字段（default_start_time 等）
+    """
     base = "/api/videos"
 
     # 封面 URL
@@ -57,6 +65,11 @@ def video_to_response(task) -> VideoResponse:
 
     status_val = task.status.value if hasattr(task.status, 'value') else str(task.status)
 
+    # 默认起始时间：优先从 task（内存）读，否则从 db_video 读
+    default_start_time = getattr(task, 'default_start_time', 0.0) or 0.0
+    if default_start_time == 0 and db_video:
+        default_start_time = db_video.default_start_time or 0.0
+
     return VideoResponse(
         id=task.id,
         filename=task.filename,
@@ -75,13 +88,14 @@ def video_to_response(task) -> VideoResponse:
         mp4_url=mp4_url,
         duration=duration,
         video_info=task.video_info,
+        default_start_time=default_start_time,
         can_download=can_download,
         can_delete=True,
     )
 
 
 @router.post("", response_model=VideoResponse)
-async def upload_video(file: UploadFile = File(...)):
+async def upload_video(file: UploadFile = File(...), db: Session = Depends(get_db)):
     """上传视频
     - 保存原始文件
     - 后台自动检测元数据 + 生成封面
@@ -97,11 +111,15 @@ async def upload_video(file: UploadFile = File(...)):
     task_manager = get_task_manager()
     task = task_manager.create_task(file.filename, content)
 
+    # 写入 DB
+    service = VideoService(db)
+    service.create_from_file(task.id, task.filename, task.original_path)
+
     return video_to_response(task)
 
 
 @router.post("/import-url", response_model=VideoResponse)
-async def import_video_from_url(body: ImportUrlRequest):
+async def import_video_from_url(body: ImportUrlRequest, db: Session = Depends(get_db)):
     """
     从 URL 导入视频（流式读取，不下载完整文件到本地）
     - 支持任意公开 HTTP/HTTPS URL
@@ -123,43 +141,93 @@ async def import_video_from_url(body: ImportUrlRequest):
     task_manager = get_task_manager()
     task = task_manager.create_task_from_url(url)
 
+    # 写入 DB
+    service = VideoService(db)
+    service.create_from_url(task.id, task.filename, task.source_url or url, task.original_path)
+
     return video_to_response(task)
 
 
 @router.get("", response_model=VideoListResponse)
-async def list_videos():
+async def list_videos(db: Session = Depends(get_db)):
     """获取视频列表（按创建时间倒序）"""
+    service = VideoService(db)
     task_manager = get_task_manager()
-    tasks = task_manager.get_all_tasks()
-    tasks.sort(key=lambda t: t.created_at, reverse=True)
 
-    return VideoListResponse(
-        videos=[video_to_response(t) for t in tasks]
-    )
+    # 从 DB 读列表，以 DB 为准（持久化）
+    db_videos = service.list_all()
+    result = []
+    for db_v in db_videos:
+        # 确保内存中有对应的 task
+        task = task_manager.get_task(db_v.id)
+        if not task:
+            # DB 有但内存没有（异常情况），同步到内存
+            service._sync_db_to_task(db_v, reset_status=True)
+            task = task_manager.get_task(db_v.id)
+        if task:
+            result.append(video_to_response(task, db_v))
+
+    return VideoListResponse(videos=result)
 
 
 @router.get("/{video_id}", response_model=VideoResponse)
-async def get_video(video_id: str):
+async def get_video(video_id: str, db: Session = Depends(get_db)):
     """获取单个视频详情"""
+    service = VideoService(db)
     task_manager = get_task_manager()
     task = task_manager.get_task(video_id)
+    db_video = service.get(video_id)
 
-    if not task:
+    if not task and not db_video:
         raise HTTPException(status_code=404, detail="Video not found")
 
-    return video_to_response(task)
+    # 如果内存没有但 DB 有，同步过来
+    if not task and db_video:
+        service._sync_db_to_task(db_video, reset_status=True)
+        task = task_manager.get_task(video_id)
+
+    return video_to_response(task, db_video)
 
 
 @router.delete("/{video_id}", response_model=MessageResponse)
-async def delete_video(video_id: str):
-    """删除视频（清理所有相关文件：原文件、封面、HLS 分片）"""
+async def delete_video(video_id: str, db: Session = Depends(get_db)):
+    """删除视频（清理 DB 记录 + 所有相关文件）"""
+    service = VideoService(db)
     task_manager = get_task_manager()
-    success = task_manager.delete_task(video_id)
 
-    if not success:
+    # 先从 DB 删除
+    db_deleted = service.delete(video_id)
+    # 再从内存删除（清理文件）
+    task_deleted = task_manager.delete_task(video_id)
+
+    if not db_deleted and not task_deleted:
         raise HTTPException(status_code=404, detail="Video not found")
 
     return MessageResponse(message="Video deleted")
+
+
+@router.patch("/{video_id}/default-start-time", response_model=VideoResponse)
+async def update_default_start_time(
+    video_id: str,
+    body: UpdateDefaultStartTimeRequest,
+    db: Session = Depends(get_db),
+):
+    """更新视频的默认播放起始时间"""
+    service = VideoService(db)
+    task_manager = get_task_manager()
+
+    if not service.get(video_id) and not task_manager.get_task(video_id):
+        raise HTTPException(status_code=404, detail="Video not found")
+
+    db_video = service.set_default_start_time(video_id, body.start_time)
+    task = task_manager.get_task(video_id)
+
+    if not task:
+        # 内存没有，从 DB 同步
+        service._sync_db_to_task(db_video, reset_status=True)
+        task = task_manager.get_task(video_id)
+
+    return video_to_response(task, db_video)
 
 
 @router.get("/{video_id}/cover")

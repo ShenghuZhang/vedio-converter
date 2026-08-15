@@ -47,6 +47,7 @@ export interface Video {
   hls_url?: string;
   mp4_ready: boolean;
   mp4_url?: string;
+  default_start_time: number;  // 默认播放起始时间（秒）
   duration: number;
   video_info: VideoInfo;
   can_download: boolean;

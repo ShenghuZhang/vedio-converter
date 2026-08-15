@@ -35,6 +35,7 @@ class VideoResponse(BaseModel):
     mp4_url: Optional[str] = None
     duration: float = 0.0
     video_info: Dict[str, Any] = {}
+    default_start_time: float = 0.0     # 默认播放起始时间（秒）
     can_download: bool = False
     can_delete: bool = True
 
@@ -47,6 +48,11 @@ class VideoListResponse(BaseModel):
 class ImportUrlRequest(BaseModel):
     """URL 导入请求"""
     url: str
+
+
+class UpdateDefaultStartTimeRequest(BaseModel):
+    """更新默认播放起始时间请求"""
+    start_time: float
 
 
 # ============================================================

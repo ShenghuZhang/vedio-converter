@@ -1,5 +1,24 @@
 
 services:
+  mysql:
+    image: mysql:8.0
+    # 国内可替换为镜像源:
+    # image: registry.cn-hangzhou.aliyuncs.com/acs/mysql:8.0
+    container_name: video-converter-mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-rootpass}
+      MYSQL_DATABASE: video_converter
+      MYSQL_USER: video
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-video123}
+    volumes:
+      - mysql_data:/var/lib/mysql
+    ports:
+      - "3306:3306"
+    networks:
+      - video-converter-network
+    restart: unless-stopped
+    command: --default-authentication-plugin=mysql_native_password --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
+
   backend:
     build:
       context: ./backend
@@ -12,10 +31,13 @@ services:
       - outputs:/app/outputs
       - hls:/app/hls
     environment:
+      - DATABASE_URL=mysql+pymysql://video:${MYSQL_PASSWORD:-video123}@mysql:3306/video_converter?charset=utf8mb4
       - OSS_ACCESS_KEY_ID=${OSS_ACCESS_KEY_ID:-}
       - OSS_ACCESS_KEY_SECRET=${OSS_ACCESS_KEY_SECRET:-}
       - OSS_ENDPOINT=${OSS_ENDPOINT:-}
       - OSS_BUCKET=${OSS_BUCKET:-}
+    depends_on:
+      - mysql
     networks:
       - video-converter-network
     restart: unless-stopped
@@ -41,3 +63,4 @@ volumes:
   uploads:
   outputs:
   hls:
+  mysql_data:

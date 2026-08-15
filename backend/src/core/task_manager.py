@@ -50,6 +50,7 @@ class Task:
     mp4_path: Optional[str] = None       # MP4 输出文件路径
     mp4_ready: bool = False              # MP4 是否已就绪
     output_format: str = 'hls'           # 当前/上次转码格式: hls / mp4
+    default_start_time: float = 0.0      # 默认播放起始时间（秒）
 
     def to_dict(self) -> dict:
         """转换为字典"""
@@ -81,6 +82,18 @@ class TaskManager:
         self._worker_thread: Optional[threading.Thread] = None
         self._running = False
         self._log_queues: Dict[str, Queue] = {}
+
+        # 钩子回调：视频检测/封面完成时调用（用于持久化到 DB）
+        self._on_prepare_done: Optional[callable] = None
+        # 钩子回调：转码完成时调用
+        self._on_transcode_done: Optional[callable] = None
+
+    def set_hooks(self, on_prepare_done=None, on_transcode_done=None):
+        """设置生命周期钩子"""
+        if on_prepare_done is not None:
+            self._on_prepare_done = on_prepare_done
+        if on_transcode_done is not None:
+            self._on_transcode_done = on_transcode_done
 
     def create_task(self, filename: str, file_content: bytes) -> Task:
         """
@@ -212,6 +225,15 @@ class TaskManager:
                 status=TaskStatus.UPLOADED,
                 status_message="点击播放开始转码"
             )
+
+            # 通知钩子：检测+封面完成
+            if self._on_prepare_done:
+                try:
+                    task = self.tasks.get(task_id)
+                    if task:
+                        self._on_prepare_done(task_id, task.video_info, task.cover_path)
+                except Exception:
+                    pass
 
         except Exception as e:
             self._update_task(
@@ -439,6 +461,12 @@ class TaskManager:
                     progress=1.0,
                     status_message="可播放"
                 )
+                # 钩子回调：HLS 转码完成
+                if self._on_transcode_done:
+                    try:
+                        self._on_transcode_done(task_id, 'hls', True, task_hls_dir)
+                    except Exception:
+                        pass
             else:
                 err_msg = result.get('error_message') or f"FFmpeg 返回码: {result['returncode']}"
                 self._update_task(
@@ -513,6 +541,12 @@ class TaskManager:
                     progress=1.0,
                     status_message="MP4 就绪"
                 )
+                # 钩子回调：MP4 转码完成
+                if self._on_transcode_done:
+                    try:
+                        self._on_transcode_done(task_id, 'mp4', True, output_path)
+                    except Exception:
+                        pass
             else:
                 err_msg = result.get('error_message') or f"FFmpeg 返回码: {result['returncode']}"
                 self._update_task(
