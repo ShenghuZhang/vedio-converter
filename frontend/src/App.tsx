@@ -1,11 +1,12 @@
 import { useState, useEffect, useCallback } from 'react';
-import { Video, Upload, RefreshCw, AlertCircle, CheckCircle2 } from 'lucide-react';
+import { Video, Upload, RefreshCw, AlertCircle, CheckCircle2, Link, FileUp } from 'lucide-react';
 import { VideoList } from './components/VideoList';
 import { VideoPlayer } from './components/VideoPlayer';
 import { FileDropzone } from './components/FileDropzone';
 import { api } from './services/api';
 import type { Video as VideoType, HealthResponse, PlaybackMode } from './types';
 
+type UploadTab = 'file' | 'url';
 
 function App() {
   const [videos, setVideos] = useState<VideoType[]>([]);
@@ -15,6 +16,9 @@ function App() {
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showDropzone, setShowDropzone] = useState(false);
+  const [uploadTab, setUploadTab] = useState<UploadTab>('file');
+  const [urlInput, setUrlInput] = useState('');
+  const [urlError, setUrlError] = useState<string | null>(null);
 
   const fetchHealth = useCallback(async () => {
     try {
@@ -116,6 +120,42 @@ function App() {
       setShowDropzone(false);
     } catch (err) {
       setError('上传失败，请重试');
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleUrlImport = async () => {
+    const url = urlInput.trim();
+    setUrlError(null);
+
+    if (!url) {
+      setUrlError('请输入视频 URL');
+      return;
+    }
+    if (!url.startsWith('http://') && !url.startsWith('https://') && !url.startsWith('oss://')) {
+      setUrlError('URL 必须以 http://、https:// 或 oss:// 开头');
+      return;
+    }
+
+    setUploading(true);
+    setError(null);
+
+    try {
+      const newVideo = await api.importVideoUrl(url);
+      await fetchVideos();
+      // 自动选中新导入的视频
+      setTimeout(() => {
+        setVideos((prev) => {
+          const v = prev.find((x) => x.id === newVideo.id);
+          if (v) setSelectedVideo(v);
+          return prev;
+        });
+      }, 100);
+      setShowDropzone(false);
+      setUrlInput('');
+    } catch (err: any) {
+      setUrlError(err.message || '导入失败，请检查 URL 是否正确');
     } finally {
       setUploading(false);
     }
@@ -261,17 +301,82 @@ function App() {
             className="bg-white rounded-2xl w-full max-w-lg p-6"
             onClick={(e) => e.stopPropagation()}
           >
-            <h3 className="text-lg font-semibold mb-4">上传视频</h3>
-            <FileDropzone
-              onFileSelected={handleFileSelected}
-              disabled={uploading || !health?.ffmpeg_available}
-            />
-            {uploading && (
-              <p className="text-center text-gray-500 mt-4 text-sm">上传中...</p>
-            )}
-            <div className="mt-4 flex justify-end">
+            <h3 className="text-lg font-semibold mb-4">添加视频</h3>
+
+            {/* Tab 切换 */}
+            <div className="flex gap-1 mb-5 bg-gray-100 rounded-lg p-1">
               <button
-                onClick={() => setShowDropzone(false)}
+                onClick={() => { setUploadTab('file'); setUrlError(null); }}
+                className={`flex-1 flex items-center justify-center gap-1.5 py-2 rounded-md text-sm font-medium transition-colors ${
+                  uploadTab === 'file'
+                    ? 'bg-white text-blue-600 shadow-sm'
+                    : 'text-gray-600 hover:text-gray-900'
+                }`}
+              >
+                <FileUp className="w-4 h-4" />
+                本地上传
+              </button>
+              <button
+                onClick={() => { setUploadTab('url'); setError(null); }}
+                className={`flex-1 flex items-center justify-center gap-1.5 py-2 rounded-md text-sm font-medium transition-colors ${
+                  uploadTab === 'url'
+                    ? 'bg-white text-blue-600 shadow-sm'
+                    : 'text-gray-600 hover:text-gray-900'
+                }`}
+              >
+                <Link className="w-4 h-4" />
+                URL 导入
+              </button>
+            </div>
+
+            {/* Tab 内容：本地上传 */}
+            {uploadTab === 'file' && (
+              <div>
+                <FileDropzone
+                  onFileSelected={handleFileSelected}
+                  disabled={uploading || !health?.ffmpeg_available}
+                />
+                {uploading && (
+                  <p className="text-center text-gray-500 mt-4 text-sm">上传中...</p>
+                )}
+              </div>
+            )}
+
+            {/* Tab 内容：URL 导入 */}
+            {uploadTab === 'url' && (
+              <div>
+                <p className="text-sm text-gray-500 mb-3">
+                支持 HTTP/HTTPS 直链和阿里云 OSS 地址，流式读取不占本地空间
+                </p>
+                <div className="space-y-3">
+                  <div>
+                    <input
+                      type="text"
+                      value={urlInput}
+                      onChange={(e) => { setUrlInput(e.target.value); setUrlError(null); }}
+                      onKeyDown={(e) => { if (e.key === 'Enter') handleUrlImport(); }}
+                      placeholder="https://example.com/video.mp4"
+                      disabled={uploading}
+                      className="w-full px-3 py-2.5 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent disabled:bg-gray-50 disabled:text-gray-400"
+                    />
+                    {urlError && (
+                      <p className="text-xs text-red-500 mt-1.5">{urlError}</p>
+                    )}
+                  </div>
+                  <button
+                    onClick={handleUrlImport}
+                    disabled={uploading || !health?.ffmpeg_available || !urlInput.trim()}
+                    className="w-full py-2.5 bg-blue-600 hover:bg-blue-700 disabled:bg-gray-400 disabled:cursor-not-allowed text-white rounded-lg transition-colors text-sm font-medium"
+                  >
+                    {uploading ? '导入中...' : '开始导入'}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="mt-5 flex justify-end">
+              <button
+                onClick={() => { setShowDropzone(false); setUrlError(null); setUrlInput(''); }}
                 disabled={uploading}
                 className="px-4 py-2 text-gray-500 hover:text-gray-700 text-sm"
               >

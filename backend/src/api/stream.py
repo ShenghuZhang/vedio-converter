@@ -15,13 +15,19 @@ router = APIRouter(prefix="/videos", tags=["stream"])
 
 
 def _get_video_and_check(video_id: str):
-    """获取任务并检查视频是否存在"""
+    """获取任务并检查视频是否存在（支持本地文件和 URL 源）"""
     task_manager = get_task_manager()
     task = task_manager.get_task(video_id)
     if not task:
         raise HTTPException(status_code=404, detail="Video not found")
-    if not task.original_path or not Path(task.original_path).exists():
+    if not task.original_path:
         raise HTTPException(status_code=404, detail="Original file not found")
+
+    # 本地文件源需要检查文件是否存在
+    source_type = getattr(task, 'source_type', 'local')
+    if source_type == 'local' and not Path(task.original_path).exists():
+        raise HTTPException(status_code=404, detail="Original file not found")
+
     return task
 
 

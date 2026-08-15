@@ -9,12 +9,21 @@ from fastapi.responses import FileResponse
 from .schemas import (
     VideoResponse,
     VideoListResponse,
-    MessageResponse
+    MessageResponse,
+    ImportUrlRequest,
 )
 from ..core import get_task_manager
 
 
 router = APIRouter(prefix="/videos", tags=["videos"])
+
+
+def _safe_exists(path: str) -> bool:
+    """安全地检查文件是否存在，权限问题等异常返回 False"""
+    try:
+        return Path(path).exists()
+    except Exception:
+        return False
 
 
 def video_to_response(task) -> VideoResponse:
@@ -23,7 +32,7 @@ def video_to_response(task) -> VideoResponse:
 
     # 封面 URL
     cover_url = None
-    if task.cover_path and Path(task.cover_path).exists():
+    if task.cover_path and _safe_exists(task.cover_path):
         cover_url = f"{base}/{task.id}/cover"
 
     # HLS URL
@@ -33,11 +42,15 @@ def video_to_response(task) -> VideoResponse:
 
     # MP4 URL
     mp4_url = None
-    if task.mp4_ready and task.mp4_path and Path(task.mp4_path).exists():
+    if task.mp4_ready and task.mp4_path and _safe_exists(task.mp4_path):
         mp4_url = f"{base}/{task.id}/mp4"
 
-    # 可下载：任何上传完成的视频都能下载原文件
-    can_download = task.status not in ['error', 'cancelled']
+    # 可下载：仅本地文件源支持下载原文件
+    source_type = getattr(task, 'source_type', 'local')
+    can_download = (
+        task.status not in ['error', 'cancelled']
+        and source_type == 'local'
+    )
 
     # 视频时长
     duration = float(task.video_info.get('duration', 0)) if task.video_info else 0.0
@@ -47,6 +60,8 @@ def video_to_response(task) -> VideoResponse:
     return VideoResponse(
         id=task.id,
         filename=task.filename,
+        source_type=source_type,
+        source_url=getattr(task, 'source_url', None),
         status=status_val,
         status_message=task.status_message,
         progress=task.progress,
@@ -81,6 +96,32 @@ async def upload_video(file: UploadFile = File(...)):
 
     task_manager = get_task_manager()
     task = task_manager.create_task(file.filename, content)
+
+    return video_to_response(task)
+
+
+@router.post("/import-url", response_model=VideoResponse)
+async def import_video_from_url(body: ImportUrlRequest):
+    """
+    从 URL 导入视频（流式读取，不下载完整文件到本地）
+    - 支持任意公开 HTTP/HTTPS URL
+    - 支持阿里云 OSS URL（配置了凭证时自动签名）
+    - FFmpeg 直接以 URL 作为输入进行转码/播放
+    """
+    url = body.url.strip()
+
+    # 基本校验
+    if not url:
+        raise HTTPException(status_code=400, detail="URL is required")
+
+    if not url.startswith(('http://', 'https://', 'oss://')):
+        raise HTTPException(
+            status_code=400,
+            detail="URL must start with http://, https://, or oss://"
+        )
+
+    task_manager = get_task_manager()
+    task = task_manager.create_task_from_url(url)
 
     return video_to_response(task)
 
@@ -200,6 +241,10 @@ async def download_video(video_id: str):
 
     if task.status in ['error', 'cancelled']:
         raise HTTPException(status_code=400, detail="Video not available")
+
+    source_type = getattr(task, 'source_type', 'local')
+    if source_type == 'url':
+        raise HTTPException(status_code=400, detail="URL source videos cannot be downloaded")
 
     if not task.original_path or not Path(task.original_path).exists():
         raise HTTPException(status_code=404, detail="File not found")

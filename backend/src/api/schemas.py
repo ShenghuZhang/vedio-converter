@@ -20,6 +20,8 @@ class VideoResponse(BaseModel):
     """视频信息（用户侧）"""
     id: str
     filename: str
+    source_type: str = 'local'      # 'local' | 'url'
+    source_url: Optional[str] = None  # source_type='url' 时的原始 URL
     status: str                     # uploaded / ready / transcoding / error
     status_message: str
     progress: float = 0.0           # 转码进度 0.0 ~ 1.0
@@ -40,6 +42,11 @@ class VideoResponse(BaseModel):
 class VideoListResponse(BaseModel):
     """视频列表响应"""
     videos: List[VideoResponse]
+
+
+class ImportUrlRequest(BaseModel):
+    """URL 导入请求"""
+    url: str
 
 
 # ============================================================

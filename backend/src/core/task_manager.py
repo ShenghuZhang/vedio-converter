@@ -33,7 +33,9 @@ class Task:
     """转码任务"""
     id: str
     filename: str
-    original_path: str
+    original_path: str                    # 本地路径 或 URL 字符串（FFmpeg 原生支持 HTTP 输入）
+    source_type: str = 'local'            # 'local' | 'url'
+    source_url: Optional[str] = None      # source_type='url' 时的原始 URL
     status: TaskStatus = TaskStatus.UPLOADED
     progress: float = 0.0
     status_message: str = "已上传"
@@ -99,6 +101,54 @@ class TaskManager:
             id=task_id,
             filename=filename,
             original_path=str(original_path)
+        )
+
+        with self._lock:
+            self.tasks[task_id] = task
+            self._log_queues[task_id] = Queue()
+
+        # 后台线程执行：检测元数据 + 生成封面
+        threading.Thread(
+            target=self._prepare_task,
+            args=(task_id,),
+            daemon=True
+        ).start()
+
+        return task
+
+    def create_task_from_url(self, url: str, filename: Optional[str] = None) -> Task:
+        """
+        从 URL 创建任务（流式读取，不下载完整文件到本地）
+        - FFmpeg/ffprobe 原生支持 HTTP/HTTPS 输入，直接把 URL 作为 -i 参数
+        - 如果是阿里云 OSS URL 且配置了凭证，自动生成签名 URL
+        - 后台线程：探测元数据 + 生成封面（都走 HTTP 输入）
+        - 封面图仍然落盘到 uploads 目录
+        """
+        from .oss_utils import generate_signed_url
+
+        task_id = str(uuid.uuid4())
+
+        # OSS 签名（如果适用）
+        signed_url = generate_signed_url(url)
+
+        # 从 URL 推断文件名
+        if not filename:
+            try:
+                from urllib.parse import urlparse
+                parsed = urlparse(url)
+                filename = parsed.path.split('/')[-1] or 'video'
+            except Exception:
+                filename = 'video'
+
+        # original_path 存签名后的 URL（FFmpeg 实际读取用）
+        # source_url 存原始 URL（用于展示）
+        task = Task(
+            id=task_id,
+            filename=filename,
+            original_path=signed_url,
+            source_type='url',
+            source_url=url,
+            status_message="正在检测视频信息..."
         )
 
         with self._lock:
@@ -238,12 +288,13 @@ class TaskManager:
                 task.status = TaskStatus.CANCELLED
                 task.status_message = "已取消"
 
-            # 删除原始文件
-            try:
-                if task.original_path and Path(task.original_path).exists():
-                    Path(task.original_path).unlink()
-            except Exception:
-                pass
+            # 删除原始文件（仅本地文件）
+            if task.source_type == 'local':
+                try:
+                    if task.original_path and Path(task.original_path).exists():
+                        Path(task.original_path).unlink()
+                except Exception:
+                    pass
 
             # 删除封面图
             try:

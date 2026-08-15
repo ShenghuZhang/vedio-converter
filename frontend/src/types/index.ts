@@ -29,9 +29,13 @@ export interface VideoInfo {
   audio_codec?: string;
 }
 
+export type VideoSourceType = 'local' | 'url';
+
 export interface Video {
   id: string;
   filename: string;
+  source_type: VideoSourceType;
+  source_url?: string;
   status: VideoStatus;
   status_message: string;
   progress: number;

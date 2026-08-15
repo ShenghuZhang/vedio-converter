@@ -50,6 +50,22 @@ class ApiClient {
     return response.json();
   }
 
+  /** 从 URL 导入视频（流式读取，不下载到本地） */
+  async importVideoUrl(url: string): Promise<Video> {
+    const response = await fetch(`${this.baseUrl}/videos/import-url`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url }),
+    });
+
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      throw new Error(data.detail || 'Import failed');
+    }
+
+    return response.json();
+  }
+
   /** 获取视频列表 */
   async getVideos(): Promise<VideoListResponse> {
     const response = await fetch(`${this.baseUrl}/videos`);
