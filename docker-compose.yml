@@ -1,0 +1,40 @@
+
+version: '3.8'
+
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: video-converter-backend
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./backend/uploads:/app/uploads
+      - ./backend/outputs:/app/outputs
+      - ./backend/hls:/app/hls
+    networks:
+      - video-converter-network
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: video-converter-frontend
+    ports:
+      - "8099:80"
+    depends_on:
+      - backend
+    networks:
+      - video-converter-network
+    restart: unless-stopped
+
+networks:
+  video-converter-network:
+    driver: bridge
+
+volumes:
+  uploads:
+  outputs:
+
