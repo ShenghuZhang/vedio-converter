@@ -1,18 +1,21 @@
 
 # 视频库 (Video Library)
 
-一个**按需转码**的视频流媒体平台，支持 HLS 流媒体播放（YouTube/优酷式拖动秒开）。
+一个**按需转码**的视频流媒体平台，支持三种播放模式：HLS 缓存、MP4 缓存、实时流。
 
 ## 功能特性
 
 - 🎬 支持多种输入格式：AVI, MKV, MOV, WEBM, FLV, WMV, M4V, MP4 等
 - ⚡ **按需转码**：上传时不转码，点击播放时才转，节省存储和计算资源
 - 📺 **HLS 流媒体播放**：fMP4 (CMAF) 分片，任意拖动秒开，对标 YouTube/优酷体验
+- 💾 **MP4 缓存模式**：转码为标准 MP4 (faststart)，支持 HTTP Range 拖动，可下载
+- 🚀 **实时流模式**：纯内存管道，不落盘，秒开播放（源为 H.264/AAC 时直接转封装）
 - 🖼️ **自动封面生成**：上传后自动提取视频帧作为缩略图
 - 📊 **实时转码进度**：转码中显示实时进度条
-- 💾 **永久缓存**：转码一次，后续播放直接用缓存
-- 🎚️ **两栏布局**：左侧视频列表，右侧播放器
-- 🐳 Docker 一键部署
+- 💿 **永久缓存**：转码一次，后续播放直接用缓存
+- 🎚️ **三种模式一键切换**：播放中随时切换模式
+- 🔢 **跳转播放**：支持输入时间直接从指定位置开始播放
+- 🐳 Docker 一键部署（命名卷存储，无权限问题）
 
 ## 系统要求
 
@@ -58,35 +61,23 @@ docker-compose down
 
 启动后访问: **http://localhost:8099**
 
+> 💡 Docker 数据使用命名卷存储（uploads / outputs / hls），容器重启数据不丢失。
+> 清除所有数据：`docker-compose down -v`
+
 ### 使用流程
 
 1. 点击「上传视频」按钮，选择本地视频文件
 2. 上传后自动生成封面和视频信息（秒级完成）
-3. 在左侧列表点击视频，首次播放会触发 HLS 转码
-4. 转码完成后自动播放，支持任意拖动进度条
-5. 再次播放同一视频直接读取缓存，秒开
+3. 在左侧列表点击视频，选择播放模式：
+   - **HLS 缓存** — 首次播放触发转码，转完后可任意拖动
+   - **MP4 缓存** — 转码为 MP4 文件，支持下载和拖动
+   - **实时流** — 秒开播放，无需等待转码（纯内存）
+4. 输入时间后点「跳转」可从指定位置开始播放
+5. 已转码的视频再次播放直接读取缓存，秒开
 
 ---
 
-### 方法 2: 使用启动脚本
-
-```bash
-# 克隆或下载项目后
-cd vedio-converter
-
-# 首次运行前需要安装依赖
-cd backend
-pip install -r requirements.txt
-cd ../frontend
-npm install
-cd ..
-
-# 启动服务
-chmod +x start.sh
-./start.sh
-```
-
-### 方法 2: 手动启动
+### 方法 2: 本地开发启动
 
 **启动后端:**
 ```bash
@@ -102,21 +93,17 @@ npm install
 npm run dev
 ```
 
-## 使用说明
+访问: **http://localhost:5173**
 
-### Docker 部署
-1. 打开浏览器访问 `http://localhost:3000`
-2. 拖拽视频文件到上传区域，或点击选择文件
-3. 等待转码完成（已是 MP4 的文件会自动跳过）
-4. 点击下载按钮获取转换后的视频
+## 三种播放模式对比
 
-### 本地开发
-1. 打开浏览器访问 `http://localhost:5173`
-2. 拖拽视频文件到上传区域，或点击选择文件
-3. 等待转码完成（已是 MP4 的文件会自动跳过）
-4. 点击下载按钮获取转换后的视频
+| 模式 | 转码方式 | 存储 | 拖动 | 启动速度 | 适用场景 |
+|------|---------|------|------|---------|----------|
+| HLS 缓存 | libx264 → fMP4 分片 | 磁盘 | ✅ 秒拖（分片级） | 慢（需等转码） | 反复观看、精确拖动 |
+| MP4 缓存 | libx264 → faststart MP4 | 磁盘 | ✅ 快（HTTP Range） | 慢（需等转码） | 下载、分享 |
+| 实时流 | 转封装 or 实时重编码 | 无（纯内存） | ✅ 重新拉流 | ✅ 秒开 | 快速预览、大文件试看 |
 
-### Docker 常用命令
+## Docker 常用命令
 
 ```bash
 # 启动服务
@@ -132,20 +119,12 @@ docker-compose logs -f frontend
 # 停止服务
 docker-compose down
 
-# 停止并删除数据卷
+# 停止并删除数据卷（清除所有上传/转码数据）
 docker-compose down -v
 
 # 重新构建并启动
 docker-compose up -d --build
 ```
-
-### Docker 数据持久化
-
-上传的文件和转码结果保存在：
-- `backend/uploads/` - 上传的原始文件
-- `backend/outputs/` - 转码后的文件
-
-这些目录通过 Docker volume 挂载，容器重启后数据不会丢失。
 
 ## 项目结构
 
@@ -154,8 +133,9 @@ vedio-converter/
 ├── frontend/              # React + TypeScript 前端
 │   ├── src/
 │   │   ├── components/
-│   │   │   ├── VideoPlayer.tsx   # HLS 播放器 (hls.js)
+│   │   │   ├── VideoPlayer.tsx   # 多模式播放器 (hls.js / native / MSE)
 │   │   │   ├── VideoList.tsx     # 视频列表
+│   │   │   ├── ProgressBar.tsx   # 转码进度条
 │   │   │   └── FileDropzone.tsx  # 文件上传
 │   │   ├── services/api.ts       # API 封装
 │   │   └── types/index.ts        # 类型定义
@@ -165,17 +145,18 @@ vedio-converter/
 ├── backend/               # Python + FastAPI 后端
 │   ├── src/
 │   │   ├── core/
-│   │   │   ├── task_manager.py   # 任务管理 + 按需转码
-│   │   │   ├── converter.py      # FFmpeg 封装 (HLS/fMP4)
+│   │   │   ├── task_manager.py   # 任务管理 + 按需转码队列
+│   │   │   ├── converter.py      # FFmpeg 封装 (HLS/MP4/实时流)
 │   │   │   └── detector.py       # 格式检测 + 封面生成
 │   │   └── api/
-│   │       ├── routes.py         # API 路由
+│   │       ├── videos.py         # 用户侧视频接口
+│   │       ├── transcode.py      # 转码操作接口
+│   │       ├── stream.py         # 实时流接口
 │   │       └── schemas.py        # Pydantic 模型
 │   ├── Dockerfile         # 后端 Docker 镜像 (含 FFmpeg)
-│   ├── uploads/          # 原始上传文件
-│   ├── hls/              # HLS 分片缓存 (fMP4)
 │   └── requirements.txt
 ├── docker-compose.yml     # Docker 编排文件
+├── CLAUDE.md              # Claude Code 项目指引
 └── README.md
 ```
 
@@ -183,14 +164,35 @@ vedio-converter/
 
 启动后端后访问 `http://localhost:8000/docs` 查看完整的 API 文档。
 
+主要接口（前缀 `/api`）：
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/health` | 健康检查 |
+| POST | `/videos` | 上传视频 |
+| GET | `/videos` | 视频列表 |
+| GET | `/videos/{id}` | 视频详情 |
+| DELETE | `/videos/{id}` | 删除视频 |
+| GET | `/videos/{id}/cover` | 封面图 |
+| GET | `/videos/{id}/hls/{file}` | HLS 分片文件 |
+| GET | `/videos/{id}/mp4` | MP4 缓存文件（支持 Range） |
+| GET | `/videos/{id}/stream` | 实时流（fMP4 管道） |
+| GET | `/videos/{id}/download` | 下载原文件 |
+| POST | `/transcode/{id}/start` | 开始转码 (hls/mp4) |
+| GET | `/transcode/{id}/status` | 转码进度 |
+| POST | `/transcode/{id}/cancel` | 取消转码 |
+
 ## 技术架构
 
 ### 核心设计
 
 ```
 上传时:  存原文件 → 检测元数据 → 生成封面 → 状态: 已上传
-播放时:  触发转码 → HLS fMP4 分片 → 状态: 可播放
-缓存:    转码结果永久保存，二次播放秒开
+播放时:  用户选择模式
+         ├─ HLS缓存 → 触发转码 → fMP4 分片 → 缓存 → 可播放
+         ├─ MP4缓存 → 触发转码 → faststart MP4 → 缓存 → 可播放
+         └─ 实时流  → FFmpeg 管道 → fMP4 → MSE → 即时播放
+缓存:    HLS/MP4 转码结果永久保存，二次播放秒开
 ```
 
 ### 技术栈
@@ -200,16 +202,27 @@ vedio-converter/
 - Vite
 - Tailwind CSS
 - **hls.js** — HLS 流媒体播放
-- react-dropzone — 文件拖拽上传
+- **MSE (MediaSource Extensions)** — 实时流播放
 - lucide-react — 图标
 
 **后端:**
 - Python 3.9+ / FastAPI
-- **FFmpeg** — 视频转码
-- **HLS + fMP4 (CMAF)** — 流媒体分片格式，浏览器兼容性最好
-- 封面图自动提取（ffmpeg 抽帧）
+- **FFmpeg** — 视频转码/转封装
+- **HLS + fMP4 (CMAF)** — 缓存流媒体格式
+- **fMP4 管道流** — 实时流模式（纯内存）
 
-### HLS 流媒体原理
+### 实时流原理
+
+```
+浏览器 MSE  ←── fMP4 碎片流 ──  FFmpeg stdout  ←──  源视频文件
+```
+
+- 源编码为 H.264/AAC 时：使用 `-c copy` 转封装，**零 CPU，秒开**
+- 源编码不兼容时：实时 libx264 重编码输出 fMP4
+- 拖动进度条：重新请求 `?start=N`，后端用 `-ss` 快速跳转
+- 纯内存管道，不落盘，关闭页面即释放
+
+### HLS 缓存格式
 
 输出为 **fMP4 (CMAF)** 格式的 HLS，每个分片约 10 秒：
 
@@ -222,9 +235,6 @@ hls/{task_id}/
 └── ...
 ```
 
-播放器按需请求分片，跳转到任意位置只需加载对应分片，实现「秒拖」体验。
-
 ## 许可证
 
 MIT
-

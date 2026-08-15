@@ -1,6 +1,4 @@
 
-version: '3.8'
-
 services:
   backend:
     build:
@@ -10,9 +8,9 @@ services:
     ports:
       - "8000:8000"
     volumes:
-      - ./backend/uploads:/app/uploads
-      - ./backend/outputs:/app/outputs
-      - ./backend/hls:/app/hls
+      - uploads:/app/uploads
+      - outputs:/app/outputs
+      - hls:/app/hls
     networks:
       - video-converter-network
     restart: unless-stopped
@@ -37,4 +35,4 @@ networks:
 volumes:
   uploads:
   outputs:
-
+  hls:

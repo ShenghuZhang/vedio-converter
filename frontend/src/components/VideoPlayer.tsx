@@ -86,7 +86,7 @@ export function VideoPlayer({ video, playbackMode, onModeChange, onStartTranscod
   }, []);
 
   // ============================================================
-  // MSE 流播放（用于 HLS 实时流和 MP4 实时流）
+  // MSE 流播放（用于实时流模式）
   // getSeekUrl(time) => string: 根据跳转时间生成新的流 URL
   // 返回 cleanup 函数
   // ============================================================
@@ -105,10 +105,29 @@ export function VideoPlayer({ video, playbackMode, onModeChange, onStartTranscod
     let sourceBuffer: SourceBuffer | null = null;
     let mediaSource: MediaSource | null = null;
     let objectUrl: string | null = null;
+    let isSeeking = false;   // 正在 seek 中，防止重入
+    let isPumping = false;   // 正在 pump 数据中
     mseAbortRef.current = false;
 
+    // 等待 sourceBuffer 不处于 updating 状态
+    const waitForUpdateEnd = (): Promise<void> => {
+      return new Promise((resolve) => {
+        if (!sourceBuffer || !sourceBuffer.updating) {
+          resolve();
+          return;
+        }
+        const onUpdateEnd = () => {
+          sourceBuffer?.removeEventListener('updateend', onUpdateEnd);
+          resolve();
+        };
+        sourceBuffer.addEventListener('updateend', onUpdateEnd);
+      });
+    };
+
+    // 启动/重启流（初始加载 or seek 后）
     const startStream = async (url: string) => {
       if (mseAbortRef.current) return;
+      if (isSeeking) return;  // 防止快速连续 seek 导致重入
 
       // 关闭已有连接
       if (abortController) abortController.abort();
@@ -116,16 +135,11 @@ export function VideoPlayer({ video, playbackMode, onModeChange, onStartTranscod
 
       try {
         const response = await fetch(url, { signal: abortController.signal });
-        if (!response.ok) {
-          throw new Error(`HTTP ${response.status}`);
-        }
-        if (!response.body) {
-          throw new Error('ReadableStream not supported');
-        }
-
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        if (!response.body) throw new Error('ReadableStream not supported');
         const reader = response.body.getReader();
 
-        // 首次请求时创建 MediaSource
+        // === 首次加载：创建 MediaSource ===
         if (!mediaSource) {
           const ms = new MediaSourceCtor() as MediaSource;
           mediaSource = ms;
@@ -133,12 +147,10 @@ export function VideoPlayer({ video, playbackMode, onModeChange, onStartTranscod
           videoEl.src = objectUrl;
 
           ms.addEventListener('sourceopen', () => {
-            // 先尝试通用的 fMP4 mime，实际编码会自动检测
             const mime = 'video/mp4; codecs="avc1.42E01E, mp4a.40.2"';
             try {
               sourceBuffer = ms.addSourceBuffer(mime);
             } catch (e) {
-              // 如果上面的 mime 不支持，尝试不带 codec 的
               try {
                 sourceBuffer = ms.addSourceBuffer('video/mp4');
               } catch (e2) {
@@ -146,68 +158,28 @@ export function VideoPlayer({ video, playbackMode, onModeChange, onStartTranscod
                 return;
               }
             }
-
             sourceBuffer.mode = 'sequence';
-            pump();
+            pump(reader, true);
           });
-        } else if (sourceBuffer && mediaSource.readyState === 'open') {
-          // seek 时：重置 buffer，重新填充
-          const ms = mediaSource;
-          sourceBuffer.abort();
-          ms.removeSourceBuffer(sourceBuffer);
-          sourceBuffer = ms.addSourceBuffer('video/mp4; codecs="avc1.42E01E, mp4a.40.2"');
-          sourceBuffer.mode = 'sequence';
-          pump();
+          return;
         }
 
-        let firstChunkAppended = false;
-
-        async function pump() {
+        // === Seek：重置 SourceBuffer ===
+        if (sourceBuffer && mediaSource.readyState === 'open') {
+          isSeeking = true;
           try {
-            while (true) {
-              if (mseAbortRef.current) {
-                reader.cancel();
-                return;
-              }
-              const { done, value } = await reader.read();
-              if (done) break;
-              if (value && sourceBuffer && mediaSource?.readyState === 'open') {
-                // 等待 buffer 不处于 updating 状态
-                if (sourceBuffer.updating) {
-                  await new Promise<void>((resolve) => {
-                    const onUpdate = () => {
-                      sourceBuffer?.removeEventListener('updateend', onUpdate);
-                      resolve();
-                    };
-                    sourceBuffer?.addEventListener('updateend', onUpdate);
-                  });
-                }
-                sourceBuffer.appendBuffer(value);
-                // 等待更新完成
-                await new Promise<void>((resolve) => {
-                  const onUpdate = () => {
-                    sourceBuffer?.removeEventListener('updateend', onUpdate);
-                    resolve();
-                  };
-                  sourceBuffer?.addEventListener('updateend', onUpdate);
-                });
-
-                // 第一块数据写入后尝试自动播放
-                if (!firstChunkAppended) {
-                  firstChunkAppended = true;
-                  videoEl?.play().catch(() => {
-                    // 自动播放被浏览器阻止（通常因为有声音），忽略错误，
-                    // 用户可以手动点击播放按钮
-                    console.log('[MSE Stream] 自动播放被阻止，等待用户手动播放');
-                  });
-                }
-              }
-            }
-          } catch (err: any) {
-            if (err.name !== 'AbortError') {
-              console.error('[MSE Stream Error]', err);
-            }
+            // 等当前更新完成
+            if (sourceBuffer.updating) await waitForUpdateEnd();
+            // abort 清空 buffer 并重置时间戳偏移
+            sourceBuffer.abort();
+            if (sourceBuffer.updating) await waitForUpdateEnd();
+          } catch (e) {
+            console.warn('[MSE Seek] abort buffer error:', e);
           }
+          isSeeking = false;
+
+          if (mseAbortRef.current) return;
+          pump(reader, false);
         }
       } catch (err: any) {
         if (err.name !== 'AbortError' && !mseAbortRef.current) {
@@ -216,28 +188,85 @@ export function VideoPlayer({ video, playbackMode, onModeChange, onStartTranscod
       }
     };
 
+    // 持续将 fetch 的数据灌入 SourceBuffer
+    async function pump(reader: ReadableStreamDefaultReader<Uint8Array>, isFirst: boolean) {
+      if (isPumping) return;
+      isPumping = true;
+
+      try {
+        while (true) {
+          if (mseAbortRef.current) {
+            reader.cancel();
+            return;
+          }
+          const { done, value } = await reader.read();
+          if (done) break;
+
+          if (value && sourceBuffer && mediaSource?.readyState === 'open') {
+            if (sourceBuffer.updating) await waitForUpdateEnd();
+            if (mseAbortRef.current) return;
+
+            sourceBuffer.appendBuffer(value);
+            await waitForUpdateEnd();
+
+            // 首次加载时，第一块数据写入后尝试自动播放
+            if (isFirst) {
+              isFirst = false;
+              videoEl.play().catch(() => {
+                console.log('[MSE Stream] 自动播放被阻止，等待用户手动播放');
+              });
+            }
+          }
+        }
+      } catch (err: any) {
+        if (err.name !== 'AbortError' && !mseAbortRef.current) {
+          console.error('[MSE Stream Error]', err);
+          setLoadError(`播放错误: ${err.message}`);
+        }
+      } finally {
+        isPumping = false;
+      }
+    }
+
     // 初始加载
     startStream(initialUrl);
 
     // 处理 seek：用户拖动进度条时重新建立流
     const handleSeeking = () => {
-      if (!videoEl || mseAbortRef.current) return;
+      if (!videoEl || mseAbortRef.current || isSeeking) return;
+      // 清除之前的错误
+      setLoadError(null);
       const targetTime = videoEl.currentTime;
       startStream(getSeekUrl(targetTime));
     };
     videoEl.addEventListener('seeking', handleSeeking);
+
+    // SourceBuffer 错误监听
+    const handleSourceBufferError = () => {
+      console.error('[MSE SourceBuffer Error]', sourceBuffer?.error);
+      setLoadError('视频解码错误，无法播放该格式');
+    };
 
     // 清理函数
     const cleanup = () => {
       mseAbortRef.current = true;
       if (abortController) abortController.abort();
       videoEl.removeEventListener('seeking', handleSeeking);
-      if (sourceBuffer && mediaSource?.readyState === 'open') {
-        try {
-          mediaSource.removeSourceBuffer(sourceBuffer);
-        } catch (e) { /* ignore */ }
+
+      if (sourceBuffer) {
+        sourceBuffer.removeEventListener('error', handleSourceBufferError);
+        if (mediaSource?.readyState === 'open') {
+          try {
+            if (sourceBuffer.updating) {
+              // 正在更新时不能直接 remove，先 abort
+              try { sourceBuffer.abort(); } catch (e) { /* ignore */ }
+            }
+            mediaSource.removeSourceBuffer(sourceBuffer);
+          } catch (e) { /* ignore */ }
+        }
+        sourceBuffer = null;
       }
-      sourceBuffer = null;
+
       mediaSource = null;
       if (objectUrl) {
         URL.revokeObjectURL(objectUrl);
@@ -291,11 +320,19 @@ export function VideoPlayer({ video, playbackMode, onModeChange, onStartTranscod
 
       case 'mp4_cached':
         if (video.mp4_ready && video.mp4_url) {
-          // 有起始时间：用 ?start= 参数加载（后端 FFmpeg -ss 流式输出）
-          const url = playStart > 0
-            ? `${video.mp4_url}?start=${playStart}`
-            : video.mp4_url;
-          videoEl.src = url;
+          // 直接加载完整 MP4 文件（faststart + HTTP Range 支持原生拖动）
+          videoEl.src = video.mp4_url;
+          // 如果指定了起始时间，加载后跳转
+          if (playStart > 0) {
+            const trySeek = () => {
+              if (videoEl.readyState >= 1) {
+                videoEl.currentTime = playStart;
+              } else {
+                videoEl.addEventListener('loadedmetadata', trySeek, { once: true });
+              }
+            };
+            trySeek();
+          }
         }
         break;
 
