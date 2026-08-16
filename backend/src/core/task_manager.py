@@ -309,6 +309,7 @@ class TaskManager:
                 status=TaskStatus.PREPARING,
                 status_message="等待转码...",
                 output_format=output_format,
+                progress=0.0,
             )
 
         # 启动工作线程
