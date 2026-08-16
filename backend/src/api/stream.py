@@ -44,6 +44,7 @@ def _stream_generator(converter, stream_id, input_path, start_time, copy):
     """生成器：从 FFmpeg stdout 读取 fMP4 数据并逐块产出"""
     process = None
     try:
+        logger.info(f"启动实时流 FFmpeg: {stream_id}, input={input_path[:80] if input_path else ''}, copy={copy}")
         process = converter.stream_mp4_pipe(
             stream_id=stream_id,
             input_path=input_path,
@@ -51,13 +52,16 @@ def _stream_generator(converter, stream_id, input_path, start_time, copy):
             copy=copy,
             use_fmp4=True,    # 输出 fMP4 碎片化格式，适合流式 MSE 播放
         )
+        chunk_count = 0
         while True:
             chunk = process.stdout.read(64 * 1024)  # 64KB 块
             if not chunk:
                 break
+            chunk_count += 1
             yield chunk
-    except Exception:
-        pass
+        logger.info(f"实时流结束: {stream_id}, 共输出 {chunk_count} 个数据块")
+    except Exception as e:
+        logger.exception(f"实时流异常: {stream_id}, {e}")
     finally:
         if process:
             try:
@@ -86,11 +90,15 @@ async def stream_video(
     task = _get_video_and_check(video_id)
     task_manager = get_task_manager()
 
+    # 获取正确的 FFmpeg 输入路径（OSS key → 签名 URL，URL → 重新签名）
+    input_path = task_manager.get_input_path(task)
+
     copy = _can_copy(task)
     mode = 'copy' if copy else 'reencode'
     stream_id = f"stream-{video_id}-{uuid.uuid4().hex[:8]}"
 
     logger.info(f"实时流请求: {video_id}, start={start}s, mode={mode}, stream_id={stream_id}")
+    logger.info(f"实时流输入路径类型: {task.source_type}, 输入: {input_path[:100] if input_path else ''}...")
 
     headers = {
         'X-Transcode-Mode': 'copy' if copy else 'reencode',
@@ -102,7 +110,7 @@ async def stream_video(
         _stream_generator(
             converter=task_manager.converter,
             stream_id=stream_id,
-            input_path=task.original_path,
+            input_path=input_path,
             start_time=start,
             copy=copy,
         ),

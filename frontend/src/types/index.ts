@@ -3,7 +3,6 @@
 // ============================================================
 
 export type PlaybackMode =
-  | 'hls_cached'    // HLS 转码缓存（重编码·落盘·分片秒拖）
   | 'mp4_cached'    // MP4 转码缓存（重编码·落盘·HTTP Range）
   | 'stream';       // 实时流（转封装优先·纯内存·MSE流式）
 
@@ -13,7 +12,7 @@ export type PlaybackMode =
 
 export type VideoStatus =
   | 'uploaded'      // 已上传，待转码
-  | 'idle'          // 未开始转码（单格式状态）
+  | 'idle'          // 未开始转码
   | 'queued'        // 排队中
   | 'preparing'     // 准备转码
   | 'transcoding'   // 转码中
@@ -31,7 +30,7 @@ export interface VideoInfo {
   audio_codec?: string;
 }
 
-export type VideoSourceType = 'local' | 'url';
+export type VideoSourceType = 'local' | 'url' | 'oss';
 
 export interface Video {
   id: string;
@@ -45,8 +44,6 @@ export interface Video {
   created_at: string;
   updated_at: string;
   cover_url?: string;
-  hls_ready: boolean;
-  hls_url?: string;
   mp4_ready: boolean;
   mp4_url?: string;
   default_start_time: number;  // 默认播放起始时间（秒）
@@ -64,27 +61,14 @@ export interface VideoListResponse {
 // Transcode - 转码侧类型
 // ============================================================
 
-/** 单种格式的转码状态 */
-export interface FormatTranscodeStatus {
-  status: 'idle' | 'queued' | 'preparing' | 'transcoding' | 'ready' | 'error' | 'cancelled';
-  progress: number;
-  status_message: string;
-  error_message?: string;
-  ready: boolean;
-}
-
 export interface TranscodeStatus {
   video_id: string;
-  status: VideoStatus;          // 整体状态（兼容旧字段）
-  progress: number;             // 整体进度（兼容旧字段）
+  status: VideoStatus;
+  progress: number;
   status_message: string;
-  output_format: 'hls' | 'mp4';
-  hls_ready: boolean;
+  output_format: 'mp4';
   mp4_ready: boolean;
   error_message?: string;
-  // 各自独立的详细状态
-  hls: FormatTranscodeStatus;
-  mp4: FormatTranscodeStatus;
 }
 
 // ============================================================

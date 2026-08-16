@@ -4,7 +4,7 @@ Videos API - 用户侧视频接口
 """
 from pathlib import Path
 from fastapi import APIRouter, UploadFile, File, HTTPException, Request, Query, Depends
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from sqlalchemy.orm import Session
 
 from .schemas import (
@@ -14,7 +14,12 @@ from .schemas import (
     ImportUrlRequest,
     UpdateDefaultStartTimeRequest,
 )
-from ..core import get_task_manager, get_logger
+from ..core import (
+    get_task_manager,
+    get_logger,
+    is_oss_storage_enabled,
+    generate_signed_url,
+)
 from ..db import get_db
 from ..services.video_service import VideoService
 
@@ -31,40 +36,51 @@ def _safe_exists(path: str) -> bool:
         return False
 
 
+def _get_cover_url(task) -> str:
+    """获取封面图 URL（OSS 签名 URL 或 API 路径）"""
+    base = "/api/videos"
+    if not task.cover_path:
+        return None
+    if is_oss_storage_enabled() and getattr(task, 'cover_source', 'local') == 'oss':
+        return generate_signed_url(task.cover_path)
+    return f"{base}/{task.id}/cover"
+
+
+def _get_mp4_url(task) -> str:
+    """获取 MP4 播放 URL（OSS 签名 URL 或 API 路径）"""
+    base = "/api/videos"
+    if not task.mp4_ready or not task.mp4.output_path:
+        return None
+    # OSS 存储模式 + OSS 源输出 → 签名 URL
+    if is_oss_storage_enabled() and task.mp4.output_source == 'oss':
+        return generate_signed_url(task.mp4.output_path)
+    # URL 源直接复用（直用源文件的情况）→ 生成签名 URL（如果是 OSS 的话）
+    if task.mp4.output_source == 'url':
+        return generate_signed_url(task.mp4.output_path)
+    return f"{base}/{task.id}/mp4"
+
+
 def video_to_response(task, db_video=None) -> VideoResponse:
     """
     将内存 Task + DB 记录合并为响应模型
     - task 提供动态状态（status/progress/error_message）
     - db_video 提供持久化字段（default_start_time 等）
     """
-    base = "/api/videos"
-
     # 封面 URL
-    cover_url = None
-    if task.cover_path and _safe_exists(task.cover_path):
-        cover_url = f"{base}/{task.id}/cover"
-
-    # HLS URL
-    hls_url = None
-    if task.hls_ready and task.hls_dir:
-        hls_url = f"{base}/{task.id}/hls/playlist.m3u8"
+    cover_url = _get_cover_url(task)
 
     # MP4 URL
-    mp4_url = None
-    if task.mp4_ready and task.mp4_path and _safe_exists(task.mp4_path):
-        mp4_url = f"{base}/{task.id}/mp4"
+    mp4_url = _get_mp4_url(task)
 
     # 可下载：仅本地文件源支持下载原文件
     source_type = getattr(task, 'source_type', 'local')
     can_download = (
         task.status not in ['error', 'cancelled']
-        and source_type == 'local'
+        and source_type in ('local', 'oss', 'url')
     )
 
     # 视频时长
     duration = float(task.video_info.get('duration', 0)) if task.video_info else 0.0
-
-    status_val = task.status.value if hasattr(task.status, 'value') else str(task.status)
 
     # 默认起始时间：优先从 task（内存）读，否则从 db_video 读
     default_start_time = getattr(task, 'default_start_time', 0.0) or 0.0
@@ -76,15 +92,13 @@ def video_to_response(task, db_video=None) -> VideoResponse:
         filename=task.filename,
         source_type=source_type,
         source_url=getattr(task, 'source_url', None),
-        status=status_val,
+        status=task.status,
         status_message=task.status_message,
         progress=task.progress,
         error_message=task.error_message,
         created_at=task.created_at.isoformat(),
         updated_at=task.updated_at.isoformat(),
         cover_url=cover_url,
-        hls_ready=task.hls_ready,
-        hls_url=hls_url,
         mp4_ready=task.mp4_ready,
         mp4_url=mp4_url,
         duration=duration,
@@ -98,7 +112,7 @@ def video_to_response(task, db_video=None) -> VideoResponse:
 @router.post("", response_model=VideoResponse)
 async def upload_video(file: UploadFile = File(...), db: Session = Depends(get_db)):
     """上传视频
-    - 保存原始文件
+    - 保存原始文件（本地或 OSS）
     - 后台自动检测元数据 + 生成封面
     - 不自动转码，需要调用 transcode API 触发
     """
@@ -244,14 +258,26 @@ async def update_default_start_time(
 
 @router.get("/{video_id}/cover")
 async def get_video_cover(video_id: str):
-    """获取视频封面图"""
+    """获取视频封面图
+    - OSS 存储: 302 重定向到签名 URL
+    - 本地存储: 直接返回文件
+    """
     task_manager = get_task_manager()
     task = task_manager.get_task(video_id)
 
     if not task:
         raise HTTPException(status_code=404, detail="Video not found")
 
-    if not task.cover_path or not Path(task.cover_path).exists():
+    if not task.cover_path:
+        raise HTTPException(status_code=404, detail="Cover not found")
+
+    # OSS 存储：重定向到签名 URL
+    if is_oss_storage_enabled() and task.cover_source == 'oss':
+        signed_url = generate_signed_url(task.cover_path)
+        return RedirectResponse(url=signed_url)
+
+    # 本地存储：直接返回文件
+    if not Path(task.cover_path).exists():
         raise HTTPException(status_code=404, detail="Cover not found")
 
     return FileResponse(
@@ -260,59 +286,12 @@ async def get_video_cover(video_id: str):
     )
 
 
-@router.get("/{video_id}/hls/{filename:path}")
-async def serve_hls_file(video_id: str, filename: str):
-    """
-    静态服务 HLS 文件 (m3u8 + m4s + init.mp4)
-    供播放器 hls.js 调用，支持任意拖动
-    """
-    task_manager = get_task_manager()
-    task = task_manager.get_task(video_id)
-
-    if not task:
-        raise HTTPException(status_code=404, detail="Video not found")
-
-    if not task.hls_dir:
-        raise HTTPException(status_code=404, detail="HLS not available")
-
-    hls_dir = Path(task.hls_dir)
-    file_path = hls_dir / filename
-
-    # 防止路径穿越
-    try:
-        file_path = file_path.resolve()
-        hls_dir_resolved = hls_dir.resolve()
-        if hls_dir_resolved not in file_path.parents and file_path != hls_dir_resolved:
-            raise HTTPException(status_code=400, detail="Invalid path")
-    except Exception:
-        raise HTTPException(status_code=400, detail="Invalid path")
-
-    if not file_path.exists() or not file_path.is_file():
-        raise HTTPException(status_code=404, detail=f"File not found: {filename}")
-
-    # Content-Type
-    suffix = file_path.suffix.lower()
-    name = file_path.name.lower()
-    if suffix == '.m3u8':
-        media_type = 'application/vnd.apple.mpegurl'
-    elif suffix == '.ts':
-        media_type = 'video/mp2t'
-    elif suffix == '.m4s' or name == 'init.mp4':
-        media_type = 'video/mp4'
-    elif suffix == '.mp4':
-        media_type = 'video/mp4'
-    else:
-        media_type = 'application/octet-stream'
-
-    return FileResponse(
-        path=str(file_path),
-        media_type=media_type
-    )
-
-
 @router.get("/{video_id}/download")
 async def download_video(video_id: str):
-    """下载原始视频文件"""
+    """下载原始视频文件
+    - OSS 存储: 302 重定向到签名 URL
+    - 本地存储: 直接返回文件
+    """
     task_manager = get_task_manager()
     task = task_manager.get_task(video_id)
 
@@ -322,10 +301,21 @@ async def download_video(video_id: str):
     if task.status in ['error', 'cancelled']:
         raise HTTPException(status_code=400, detail="Video not available")
 
-    source_type = getattr(task, 'source_type', 'local')
-    if source_type == 'url':
-        raise HTTPException(status_code=400, detail="URL source videos cannot be downloaded")
+    # OSS 存储：重定向到签名 URL
+    if is_oss_storage_enabled() and task.source_type == 'oss':
+        signed_url = generate_signed_url(task.original_path)
+        # 添加下载文件名
+        from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
+        parsed = urlparse(signed_url)
+        # 尝试在签名 URL 中加入 response-content-disposition（OSS 支持）
+        # 简化处理：直接重定向，浏览器会根据 URL 判断
+        return RedirectResponse(url=signed_url)
 
+    # URL 源：重定向到原始 URL
+    if task.source_type == 'url':
+        return RedirectResponse(url=task.original_path)
+
+    # 本地存储
     if not task.original_path or not Path(task.original_path).exists():
         raise HTTPException(status_code=404, detail="File not found")
 
@@ -337,9 +327,15 @@ async def download_video(video_id: str):
 
 
 @router.get("/{video_id}/mp4")
-async def get_mp4_video(video_id: str, request: Request, start: float = Query(0, ge=0, description="从第几秒开始播放")):
+async def get_mp4_video(
+    video_id: str,
+    request: Request,
+    start: float = Query(0, ge=0, description="从第几秒开始播放"),
+):
     """获取转码后的 MP4 文件
-    - 无 start 参数：返回完整文件，支持 HTTP Range 拖动
+    - 无 start 参数：
+      - OSS 存储: 302 重定向到签名 URL（OSS 原生支持 Range 拖动）
+      - 本地存储: 返回完整文件，支持 HTTP Range 拖动
     - 有 start 参数：从指定时间开始流式输出（FFmpeg -ss，秒开）
     """
     task_manager = get_task_manager()
@@ -348,24 +344,31 @@ async def get_mp4_video(video_id: str, request: Request, start: float = Query(0,
     if not task:
         raise HTTPException(status_code=404, detail="Video not found")
 
-    if not task.mp4_ready or not task.mp4_path:
+    if not task.mp4_ready or not task.mp4.output_path:
         raise HTTPException(status_code=400, detail="MP4 not ready, start transcode first")
-
-    mp4_path = Path(task.mp4_path)
-    if not mp4_path.exists():
-        raise HTTPException(status_code=404, detail="MP4 file not found")
 
     # 指定起始时间：用 FFmpeg -ss 快速跳转后流式输出
     if start > 0:
         import uuid
         stream_id = f"mp4seek-{video_id}-{uuid.uuid4().hex[:8]}"
 
+        # 获取可用于 FFmpeg 输入的路径
+        if is_oss_storage_enabled() and task.mp4.output_source == 'oss':
+            input_path = generate_signed_url(task.mp4.output_path)
+        elif task.mp4.output_source == 'url':
+            # URL 源：重新生成签名（避免过期）
+            input_path = generate_signed_url(task.mp4.output_path)
+        else:
+            input_path = task.mp4.output_path
+            if not Path(input_path).exists():
+                raise HTTPException(status_code=404, detail="MP4 file not found")
+
         def stream_from_start():
             process = task_manager.converter.stream_mp4_pipe(
                 stream_id=stream_id,
-                input_path=str(mp4_path),
+                input_path=input_path,
                 start_time=start,
-                copy=True,        # 已转码缓存的 MP4 肯定是 H.264/AAC，直接 copy
+                copy=True,        # MP4 缓存肯定是 H.264/AAC，直接 copy
                 use_fmp4=False,   # 输出 faststart MP4
             )
             try:
@@ -377,7 +380,6 @@ async def get_mp4_video(video_id: str, request: Request, start: float = Query(0,
             finally:
                 task_manager.converter.cancel(stream_id)
 
-        from fastapi.responses import StreamingResponse
         return StreamingResponse(
             stream_from_start(),
             media_type='video/mp4',
@@ -386,6 +388,22 @@ async def get_mp4_video(video_id: str, request: Request, start: float = Query(0,
                 "Cache-Control": "no-cache",
             },
         )
+
+    # 无 start 参数
+    # OSS 存储：重定向到签名 URL（OSS 原生支持 Range）
+    if is_oss_storage_enabled() and task.mp4.output_source == 'oss':
+        signed_url = generate_signed_url(task.mp4.output_path)
+        return RedirectResponse(url=signed_url)
+
+    # URL 源：重新生成签名后重定向
+    if task.mp4.output_source == 'url':
+        signed_url = generate_signed_url(task.mp4.output_path)
+        return RedirectResponse(url=signed_url)
+
+    # 本地存储：支持 HTTP Range
+    mp4_path = Path(task.mp4.output_path)
+    if not mp4_path.exists():
+        raise HTTPException(status_code=404, detail="MP4 file not found")
 
     file_size = mp4_path.stat().st_size
     range_header = request.headers.get("range")
@@ -442,7 +460,6 @@ async def get_mp4_video(video_id: str, request: Request, start: float = Query(0,
                 yield chunk
                 remaining -= len(chunk)
 
-    from fastapi.responses import StreamingResponse
     return StreamingResponse(
         iter_file(),
         status_code=206,

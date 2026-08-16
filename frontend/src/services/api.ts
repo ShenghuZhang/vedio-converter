@@ -110,11 +110,6 @@ class ApiClient {
     return `${this.baseUrl}/videos/${videoId}/cover`;
   }
 
-  /** HLS 播放地址 URL */
-  getHlsUrl(videoId: string): string {
-    return `${this.baseUrl}/videos/${videoId}/hls/playlist.m3u8`;
-  }
-
   /** 下载原始文件 URL */
   getDownloadUrl(videoId: string): string {
     return `${this.baseUrl}/videos/${videoId}/download`;
@@ -134,10 +129,8 @@ class ApiClient {
   // Transcode API - 转码侧接口
   // ============================================================
 
-  /** 触发转码（按需转码）
-   * @param outputFormat 'hls' | 'mp4'，默认 'hls'
-   */
-  async startTranscode(videoId: string, outputFormat: 'hls' | 'mp4' = 'hls'): Promise<TranscodeStatus> {
+  /** 触发 MP4 转码（按需转码） */
+  async startTranscode(videoId: string, outputFormat: 'mp4' = 'mp4'): Promise<TranscodeStatus> {
     const response = await fetch(`${this.baseUrl}/transcode/${videoId}/start`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

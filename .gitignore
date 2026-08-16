@@ -53,4 +53,5 @@ Thumbs.db
 
 # Logs
 *.log
-
+.env
+*.mp4

@@ -12,22 +12,20 @@ interface VideoListProps {
 
 // 根据播放模式判断这个视频是否"已就绪"
 function isModeReady(video: Video, mode: PlaybackMode): boolean {
-  switch (mode) {
-    case 'hls_cached':
-      return video.hls_ready;
-    case 'mp4_cached':
-      return video.mp4_ready;
-    case 'stream':
-      return true; // 实时流永远就绪
-    default:
-      return false;
+  if (mode === 'mp4_cached') {
+    return video.mp4_ready;
   }
+  return true; // 实时流永远就绪
 }
 
 // 根据播放模式获取状态文本
 function getModeStatusLabel(video: Video, mode: PlaybackMode): string {
-  // 正在转码中（全局状态）
-  if (video.status === 'transcoding' || video.status === 'preparing') {
+  // 正在转码中
+  if (
+    video.status === 'transcoding' ||
+    video.status === 'preparing' ||
+    video.status === 'queued'
+  ) {
     return '转码中';
   }
   if (video.status === 'error') {
@@ -37,7 +35,7 @@ function getModeStatusLabel(video: Video, mode: PlaybackMode): string {
   if (mode === 'stream') {
     return '可播放';
   }
-  // 缓存模式：看对应格式是否就绪
+  // 缓存模式：看是否就绪
   if (isModeReady(video, mode)) {
     return '可播放';
   }
@@ -46,7 +44,11 @@ function getModeStatusLabel(video: Video, mode: PlaybackMode): string {
 
 // 根据播放模式获取状态图标
 function getModeStatusIcon(video: Video, mode: PlaybackMode) {
-  if (video.status === 'transcoding' || video.status === 'preparing') {
+  if (
+    video.status === 'transcoding' ||
+    video.status === 'preparing' ||
+    video.status === 'queued'
+  ) {
     return <Loader2 className="w-4 h-4 text-blue-500 animate-spin" />;
   }
   if (video.status === 'error') {
@@ -97,7 +99,10 @@ export function VideoList({ videos, selectedId, playbackMode, onSelect, onDelete
     <div className="space-y-2 overflow-y-auto">
       {videos.map((video) => {
         const isActive = video.id === selectedId;
-        const isTranscoding = video.status === 'transcoding' || video.status === 'preparing';
+        const isTranscoding =
+          video.status === 'transcoding' ||
+          video.status === 'preparing' ||
+          video.status === 'queued';
         const modeReady = isModeReady(video, playbackMode);
 
         return (

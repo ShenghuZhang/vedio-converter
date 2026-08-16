@@ -1,6 +1,4 @@
-
 import { useEffect, useRef, useState, useCallback } from 'react';
-import Hls from 'hls.js';
 import { Loader2, AlertCircle, Film, Zap, HardDrive, SkipForward, Timer } from 'lucide-react';
 import type { Video, PlaybackMode } from '../types';
 import { api } from '../services/api';
@@ -35,7 +33,6 @@ function parseTimeInput(str: string): number {
 
 
 const MODE_OPTIONS: { value: PlaybackMode; label: string; icon: 'cache' | 'bolt'; desc: string }[] = [
-  { value: 'hls_cached', label: 'HLS 缓存', icon: 'cache', desc: '重编码·落盘·分片秒拖' },
   { value: 'mp4_cached', label: 'MP4 缓存', icon: 'cache', desc: '重编码·落盘·可下载' },
   { value: 'stream',     label: '实时流',   icon: 'bolt',  desc: '转封装·秒开·不落盘' },
 ];
@@ -43,7 +40,6 @@ const MODE_OPTIONS: { value: PlaybackMode; label: string; icon: 'cache' | 'bolt'
 
 export function VideoPlayer({ video, playbackMode, onModeChange, onStartTranscode, onRetry, onSetDefaultStartTime }: VideoPlayerProps) {
   const videoElRef = useRef<HTMLVideoElement>(null);
-  const hlsRef = useRef<Hls | null>(null);
   const mseAbortRef = useRef<boolean>(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [seekInput, setSeekInput] = useState('');
@@ -83,35 +79,6 @@ export function VideoPlayer({ video, playbackMode, onModeChange, onStartTranscod
       setSavingDefault(false);
     }
   }, [seekInput, video, onSetDefaultStartTime]);
-
-  // ============================================================
-  // 模式 ①: HLS 转码缓存 (hls.js)
-  // ============================================================
-  const loadHlsCached = useCallback((url: string) => {
-    const videoEl = videoElRef.current;
-    if (!videoEl) return;
-
-    if (videoEl.canPlayType('application/vnd.apple.mpegurl')) {
-      videoEl.src = url;
-      return;
-    }
-
-    if (Hls.isSupported()) {
-      const hls = new Hls({ enableWorker: true, lowLatencyMode: false });
-      hls.loadSource(url);
-      hls.attachMedia(videoEl);
-      hls.on(Hls.Events.ERROR, (_, data) => {
-        console.error('[HLS Error]', data.type, data.details, data);
-        if (data.fatal) {
-          const errMsg = data.error ? data.error.message : data.details;
-          setLoadError(`播放错误: ${errMsg}`);
-        }
-      });
-      hlsRef.current = hls;
-    } else {
-      setLoadError('您的浏览器不支持 HLS 播放');
-    }
-  }, []);
 
   // ============================================================
   // MSE 流播放（用于实时流模式）
@@ -316,10 +283,6 @@ export function VideoPlayer({ video, playbackMode, onModeChange, onStartTranscod
 
     // 清理之前的实例
     mseAbortRef.current = true;
-    if (hlsRef.current) {
-      hlsRef.current.destroy();
-      hlsRef.current = null;
-    }
     if (videoEl.src) {
       videoEl.removeAttribute('src');
       videoEl.load();
@@ -329,26 +292,9 @@ export function VideoPlayer({ video, playbackMode, onModeChange, onStartTranscod
 
     // 根据模式加载
     switch (playbackMode) {
-      case 'hls_cached':
-        if (video.hls_ready && video.hls_url) {
-          loadHlsCached(video.hls_url);
-          // 如果指定了起始时间，加载后跳转
-          if (playStart > 0) {
-            const trySeek = () => {
-              if (videoEl.readyState >= 1) {
-                videoEl.currentTime = playStart;
-              } else {
-                videoEl.addEventListener('loadedmetadata', trySeek, { once: true });
-              }
-            };
-            trySeek();
-          }
-        }
-        break;
-
       case 'mp4_cached':
         if (video.mp4_ready && video.mp4_url) {
-          // 直接加载完整 MP4 文件（faststart + HTTP Range 支持原生拖动）
+          // 直接加载 MP4 文件（faststart + HTTP Range 支持原生拖动）
           videoEl.src = video.mp4_url;
           // 如果指定了起始时间，加载后跳转
           if (playStart > 0) {
@@ -374,81 +320,39 @@ export function VideoPlayer({ video, playbackMode, onModeChange, onStartTranscod
 
     return () => {
       mseAbortRef.current = true;
-      if (hlsRef.current) {
-        hlsRef.current.destroy();
-        hlsRef.current = null;
-      }
       if (mseCleanup) {
         mseCleanup();
         mseCleanup = null;
       }
     };
-  }, [video?.id, playbackMode, video?.hls_ready, video?.hls_url, video?.mp4_ready, video?.mp4_url,
-      playStart, loadHlsCached, loadMseStream]);
+  }, [video?.id, playbackMode, video?.mp4_ready, video?.mp4_url,
+      playStart, loadMseStream]);
 
   // ============================================================
-  // 渲染辅助
+  // 转码状态相关
   // ============================================================
 
   // 当前模式是否为缓存模式（需要等转码）
-  const isCachedMode = playbackMode === 'hls_cached' || playbackMode === 'mp4_cached';
-
-  // 当前模式对应的格式
-  const currentFormat = playbackMode === 'mp4_cached' ? 'mp4' : 'hls';
-
-  // 获取当前格式的详细转码状态（如果有）
-  const currentFormatState = video
-    ? (video as any)[currentFormat] as { status: string; progress: number; status_message: string; ready: boolean; error_message?: string } | undefined
-    : undefined;
+  const isCachedMode = playbackMode === 'mp4_cached';
 
   // 缓存模式下是否已就绪；实时流模式直接就绪
   const isReady = (() => {
     if (!isCachedMode) return true;
-    // 优先用详细状态字段
-    if (currentFormatState) return currentFormatState.ready;
-    // 回退到旧字段
-    if (playbackMode === 'hls_cached') return video?.hls_ready ?? false;
-    if (playbackMode === 'mp4_cached') return video?.mp4_ready ?? false;
-    return false;
+    return video?.mp4_ready ?? false;
   })();
 
   // 当前格式是否正在转码中（排队中、准备中、转码中都算）
   const isTranscoding = (() => {
     if (!isCachedMode || !video) return false;
-    if (currentFormatState) {
-      return currentFormatState.status === 'transcoding'
-        || currentFormatState.status === 'preparing'
-        || currentFormatState.status === 'queued';
-    }
-    // 回退到整体状态判断（注意：整体状态可能是另一种格式的转码状态，这里作为兜底）
     return video.status === 'transcoding'
       || video.status === 'preparing'
       || video.status === 'queued';
   })();
 
-  // 当前格式的进度
-  const currentProgress = (() => {
-    if (currentFormatState) return currentFormatState.progress;
-    return video?.progress ?? 0;
-  })();
-
-  // 当前格式的状态消息
-  const currentStatusMessage = (() => {
-    if (currentFormatState) return currentFormatState.status_message;
-    return video?.status_message ?? '';
-  })();
-
   // 当前格式是否错误
   const isError = (() => {
     if (!isCachedMode || !video) return false;
-    if (currentFormatState) return currentFormatState.status === 'error';
     return video.status === 'error';
-  })();
-
-  // 当前格式的错误消息
-  const currentErrorMessage = (() => {
-    if (currentFormatState && currentFormatState.error_message) return currentFormatState.error_message;
-    return video?.error_message;
   })();
 
   // 转码秒表：转码进行中时计时
@@ -468,7 +372,7 @@ export function VideoPlayer({ video, playbackMode, onModeChange, onStartTranscod
     return () => clearInterval(interval);
   }, [isTranscoding]);
 
-  // 格式化秒表时间：MM:SS 或 HH:MM:SS
+  // 格式化秒表时间
   const formatElapsed = (seconds: number): string => {
     const h = Math.floor(seconds / 3600);
     const m = Math.floor((seconds % 3600) / 60);
@@ -479,8 +383,9 @@ export function VideoPlayer({ video, playbackMode, onModeChange, onStartTranscod
 
   // 估算剩余时间
   const estimatedRemaining = (() => {
-    if (currentProgress <= 0 || elapsedSeconds <= 0) return null;
-    const totalEstimated = elapsedSeconds / currentProgress;
+    const progress = video?.progress ?? 0;
+    if (progress <= 0 || elapsedSeconds <= 0) return null;
+    const totalEstimated = elapsedSeconds / progress;
     const remaining = Math.max(0, Math.round(totalEstimated - elapsedSeconds));
     return remaining;
   })();
@@ -526,7 +431,7 @@ export function VideoPlayer({ video, playbackMode, onModeChange, onStartTranscod
             <input
               type="text"
               value={seekInput}
-              onChange={(e) => setSeekInput(e.target.value)}
+              onChange={(e) => { setSeekInput(e.target.value); }}
               onKeyDown={(e) => { if (e.key === 'Enter') handleSeekTo(); }}
               placeholder="1:30 或 90"
               className="bg-transparent text-gray-200 text-xs w-20 outline-none placeholder:text-gray-500"
@@ -596,19 +501,17 @@ export function VideoPlayer({ video, playbackMode, onModeChange, onStartTranscod
                 </div>
               </div>
               <p className="text-xl font-medium mb-2">
-                {playbackMode === 'hls_cached' ? '正在转 HLS' : '正在转 MP4'}
+                正在转 MP4
               </p>
               <p className="text-sm text-gray-300 mb-5">
-                {playbackMode === 'hls_cached'
-                  ? '转码完成后可秒拖播放，可随时切换到其他模式'
-                  : '转码完成后可播放和下载，可随时切换到其他模式'}
+                转码完成后可播放和下载，可随时切换到实时流模式
               </p>
               <div className="w-full">
-                <ProgressBar progress={currentProgress} status={currentFormatState?.status || video?.status || ''} />
+                <ProgressBar progress={video.progress} status={video.status} />
               </div>
               <div className="flex items-center justify-center gap-4 mt-3">
                 <p className="text-sm text-gray-400">
-                  {Math.round(currentProgress * 100)}%
+                  {Math.round((video.progress ?? 0) * 100)}%
                 </p>
                 <div className="flex items-center gap-1.5 text-sm text-gray-400 font-mono">
                   <Timer className="w-4 h-4" />
@@ -621,7 +524,7 @@ export function VideoPlayer({ video, playbackMode, onModeChange, onStartTranscod
                 )}
               </div>
               <p className="text-xs text-gray-500 mt-2">
-                {currentStatusMessage}
+                {video.status_message}
               </p>
             </div>
           </div>
@@ -635,24 +538,11 @@ export function VideoPlayer({ video, playbackMode, onModeChange, onStartTranscod
                 <Film className="w-8 h-8 text-gray-400" />
               </div>
               <p className="text-xl font-medium mb-2">
-                {playbackMode === 'hls_cached' ? 'HLS 尚未转码' : 'MP4 尚未转码'}
+                MP4 尚未转码
               </p>
               <p className="text-sm text-gray-300 mb-4">
-                {playbackMode === 'hls_cached'
-                  ? '转码完成后可秒拖播放'
-                  : '转码完成后可播放和下载'}
+                转码完成后可播放和下载
               </p>
-              {/* 如果另一种格式已就绪，提示可以切换 */}
-              {(playbackMode === 'hls_cached' && video?.mp4_ready) && (
-                <p className="text-sm text-green-400 mb-5">
-                  （MP4 已转好，可切换到 MP4 缓存直接播放）
-                </p>
-              )}
-              {(playbackMode === 'mp4_cached' && video?.hls_ready) && (
-                <p className="text-sm text-green-400 mb-5">
-                  （HLS 已转好，可切换到 HLS 缓存直接播放）
-                </p>
-              )}
               {onStartTranscode && (
                 <button
                   onClick={onStartTranscode}
@@ -672,7 +562,7 @@ export function VideoPlayer({ video, playbackMode, onModeChange, onStartTranscod
               <AlertCircle className="w-12 h-12 mx-auto mb-4 text-red-500" />
               <p className="text-xl font-medium mb-2">转码失败</p>
               <p className="text-sm text-gray-400 mb-6">
-                {currentErrorMessage || '未知错误'}
+                {video.error_message || '未知错误'}
               </p>
               {onRetry && (
                 <button

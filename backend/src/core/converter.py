@@ -393,10 +393,30 @@ class VideoConverter:
         process = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,   # 不丢 stderr，线程读取后记录日志
             bufsize=1024 * 1024,  # 1MB 缓冲
         )
         self._running_processes[stream_id] = process
+
+        # 后台线程读取 stderr，前 N 行错误记录到日志
+        def _read_stderr():
+            try:
+                error_lines = []
+                for line in process.stderr:
+                    line_str = line.decode('utf-8', errors='replace').rstrip()
+                    if line_str:
+                        error_lines.append(line_str)
+                        # 只保留最后 20 行，避免日志太多
+                        if len(error_lines) > 40:
+                            error_lines = error_lines[-20:]
+                # 进程结束后，如果非 0 退出，记录错误
+                if process.returncode and process.returncode != 0 and error_lines:
+                    logger.error(f"实时流 FFmpeg 错误 [{stream_id}]:\n" + '\n'.join(error_lines[-10:]))
+            except Exception:
+                pass
+
+        stderr_thread = threading.Thread(target=_read_stderr, daemon=True)
+        stderr_thread.start()
         return process
 
     def cancel(self, task_id: str):

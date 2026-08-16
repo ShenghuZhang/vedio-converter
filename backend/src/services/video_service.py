@@ -22,7 +22,7 @@ class VideoService:
     def load_all_to_memory(self):
         """
         启动时从数据库加载所有视频到内存中的 TaskManager
-        转码状态统一重置为 idle（因为进程已不存在，运行中的转码会丢失）
+        转码状态统一重置为 idle（因为进程已不存在）
         """
         videos = self.db.query(VideoModel).all()
         for v in videos:
@@ -98,15 +98,6 @@ class VideoService:
     # ============================================================
     # 转码完成更新
     # ============================================================
-    def set_hls_ready(self, video_id: str, hls_dir: str):
-        db_video = self.get(video_id)
-        if not db_video:
-            return
-        db_video.hls_ready = 1
-        db_video.hls_dir = hls_dir
-        db_video.updated_at = datetime.utcnow()
-        self.db.commit()
-
     def set_mp4_ready(self, video_id: str, mp4_path: str):
         db_video = self.get(video_id)
         if not db_video:
@@ -118,7 +109,6 @@ class VideoService:
 
     def set_transcode_error(self, video_id: str, error_message: str):
         """转码出错时记录错误信息（存到 task，DB 里不单独存错误字段，主要靠内存）"""
-        # 转码状态是内存管理，DB 只持久化静态信息，这里不用更新
         pass
 
     # ============================================================
@@ -154,7 +144,7 @@ class VideoService:
     # ============================================================
     def _sync_db_to_task(self, db_video: VideoModel, reset_status: bool = False):
         """将 DB 记录同步到内存 TaskManager"""
-        from ..core.task_manager import Task, FormatTranscodeState
+        from ..core.task_manager import Task, MP4TranscodeState
 
         task = self.task_manager.get_task(db_video.id)
         if task:
@@ -171,18 +161,6 @@ class VideoService:
                 'format': db_video.format,
                 'size': db_video.size,
             }
-            # 更新 HLS 状态
-            if db_video.hls_ready and db_video.hls_dir:
-                task.hls.ready = True
-                task.hls.output_path = db_video.hls_dir
-                task.hls.status = TranscodeStatus.READY
-                task.hls.progress = 1.0
-                task.hls.status_message = "HLS 就绪"
-            elif reset_status:
-                task.hls.status = TranscodeStatus.IDLE
-                task.hls.ready = False
-                task.hls.progress = 0.0
-                task.hls.status_message = "未转码"
             # 更新 MP4 状态
             if db_video.mp4_ready and db_video.mp4_path:
                 task.mp4.ready = True
@@ -190,6 +168,11 @@ class VideoService:
                 task.mp4.status = TranscodeStatus.READY
                 task.mp4.progress = 1.0
                 task.mp4.status_message = "MP4 就绪"
+                # 判断输出源（本地路径还是 OSS key）
+                if db_video.mp4_path.startswith('outputs/'):
+                    task.mp4.output_source = 'oss'
+                else:
+                    task.mp4.output_source = 'local'
             elif reset_status:
                 task.mp4.status = TranscodeStatus.IDLE
                 task.mp4.ready = False
@@ -197,22 +180,18 @@ class VideoService:
                 task.mp4.status_message = "未转码"
         else:
             # 不存在，创建新 task
-            # 构造 HLS 状态
-            hls_state = FormatTranscodeState(
-                status=TranscodeStatus.READY if (db_video.hls_ready and db_video.hls_dir) else TranscodeStatus.IDLE,
-                ready=bool(db_video.hls_ready and db_video.hls_dir),
-                output_path=db_video.hls_dir if (db_video.hls_ready and db_video.hls_dir) else None,
-                progress=1.0 if (db_video.hls_ready and db_video.hls_dir) else 0.0,
-                status_message="HLS 就绪" if (db_video.hls_ready and db_video.hls_dir) else "未转码",
-            )
-            # 构造 MP4 状态
-            mp4_state = FormatTranscodeState(
-                status=TranscodeStatus.READY if (db_video.mp4_ready and db_video.mp4_path) else TranscodeStatus.IDLE,
-                ready=bool(db_video.mp4_ready and db_video.mp4_path),
-                output_path=db_video.mp4_path if (db_video.mp4_ready and db_video.mp4_path) else None,
-                progress=1.0 if (db_video.mp4_ready and db_video.mp4_path) else 0.0,
-                status_message="MP4 就绪" if (db_video.mp4_ready and db_video.mp4_path) else "未转码",
-            )
+            mp4_state = MP4TranscodeState()
+            if db_video.mp4_ready and db_video.mp4_path:
+                mp4_state.ready = True
+                mp4_state.output_path = db_video.mp4_path
+                mp4_state.status = TranscodeStatus.READY
+                mp4_state.progress = 1.0
+                mp4_state.status_message = "MP4 就绪"
+                if db_video.mp4_path.startswith('outputs/'):
+                    mp4_state.output_source = 'oss'
+                else:
+                    mp4_state.output_source = 'local'
+
             task = Task(
                 id=db_video.id,
                 filename=db_video.filename,
@@ -231,7 +210,6 @@ class VideoService:
                     'format': db_video.format,
                     'size': db_video.size,
                 },
-                hls=hls_state,
                 mp4=mp4_state,
                 created_at=db_video.created_at,
                 updated_at=db_video.updated_at,

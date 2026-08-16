@@ -12,7 +12,7 @@ function App() {
   const [videos, setVideos] = useState<VideoType[]>([]);
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [selectedVideo, setSelectedVideo] = useState<VideoType | null>(null);
-  const [playbackMode, setPlaybackMode] = useState<PlaybackMode>('hls_cached');
+  const [playbackMode, setPlaybackMode] = useState<PlaybackMode>('mp4_cached');
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showDropzone, setShowDropzone] = useState(false);
@@ -61,29 +61,12 @@ function App() {
     if (!selectedVideo) return;
     // 实时流模式不需要轮询转码进度
     if (playbackMode === 'stream') return;
-
-    // 判断当前播放模式对应的格式是否在转码中（排队中也算）
-    const currentFormat = playbackMode === 'mp4_cached' ? 'mp4' : 'hls';
-    const fmtState = (selectedVideo as any)[currentFormat];
-    let isCurrentFormatTranscoding = false;
-
-    if (fmtState && fmtState.status) {
-      // 有详细状态字段，精确判断
-      isCurrentFormatTranscoding =
-        fmtState.status === 'transcoding' ||
-        fmtState.status === 'preparing' ||
-        fmtState.status === 'queued';
-    } else {
-      // 没有详细状态字段，用整体 status 兜底判断
-      // 注意：整体 status 可能反映的是另一种格式的转码状态，
-      // 但作为兜底仍然启动轮询，第一次轮询后就能拿到准确的详细状态
-      isCurrentFormatTranscoding =
-        selectedVideo.status === 'transcoding' ||
-        selectedVideo.status === 'preparing' ||
-        selectedVideo.status === 'queued';
-    }
-
-    if (!isCurrentFormatTranscoding) return;
+    // 不在转码中就不轮询
+    if (
+      selectedVideo.status !== 'transcoding' &&
+      selectedVideo.status !== 'preparing' &&
+      selectedVideo.status !== 'queued'
+    ) return;
 
     const interval = setInterval(async () => {
       try {
@@ -93,15 +76,10 @@ function App() {
           status: status.status,
           status_message: status.status_message,
           progress: status.progress,
-          hls_ready: status.hls_ready,
-          hls_url: status.hls_ready ? api.getHlsUrl(selectedVideo.id) : selectedVideo.hls_url,
           mp4_ready: status.mp4_ready,
           mp4_url: status.mp4_ready ? api.getMp4Url(selectedVideo.id) : selectedVideo.mp4_url,
           error_message: status.error_message,
-          // 各自独立的详细状态
-          hls: status.hls,
-          mp4: status.mp4,
-        } as any;
+        } as VideoType;
         // 同步更新选中视频和列表
         setSelectedVideo(updated);
         setVideos((prev) =>
@@ -113,35 +91,23 @@ function App() {
     }, 1000);
 
     return () => clearInterval(interval);
-  }, [
-    selectedVideo?.id,
-    selectedVideo?.status,
-    playbackMode,
-    (selectedVideo as any)?.hls?.status,
-    (selectedVideo as any)?.mp4?.status,
-  ]);
+  }, [selectedVideo?.id, selectedVideo?.status, playbackMode]);
 
   // 手动触发转码（用户点击开始转码按钮时调用）
   const handleStartTranscode = useCallback(async () => {
     if (!selectedVideo) return;
-    const format = playbackMode === 'mp4_cached' ? 'mp4' : 'hls';
     try {
-      const status = await api.startTranscode(selectedVideo.id, format);
+      const status = await api.startTranscode(selectedVideo.id, 'mp4');
       // 立即用返回的转码状态更新 selectedVideo，确保轮询能正确启动
       const updated = {
         ...selectedVideo,
         status: status.status,
         status_message: status.status_message,
         progress: status.progress,
-        hls_ready: status.hls_ready,
-        hls_url: status.hls_ready ? api.getHlsUrl(selectedVideo.id) : selectedVideo.hls_url,
         mp4_ready: status.mp4_ready,
         mp4_url: status.mp4_ready ? api.getMp4Url(selectedVideo.id) : selectedVideo.mp4_url,
         error_message: status.error_message,
-        // 各自独立的详细状态
-        hls: status.hls,
-        mp4: status.mp4,
-      } as any;
+      } as VideoType;
       setSelectedVideo(updated);
       setVideos((prev) =>
         prev.map((v) => (v.id === selectedVideo.id ? updated : v))
@@ -151,7 +117,7 @@ function App() {
     } catch (err) {
       console.error('Failed to start transcode:', err);
     }
-  }, [selectedVideo, playbackMode, fetchVideos]);
+  }, [selectedVideo, fetchVideos]);
 
   const handleFileSelected = async (file: File) => {
     setUploading(true);
@@ -265,7 +231,7 @@ function App() {
             </div>
             <div>
               <h1 className="text-xl font-bold text-gray-900">视频库</h1>
-              <p className="text-xs text-gray-500">按需转码 · HLS 流媒体播放</p>
+              <p className="text-xs text-gray-500">按需转码 · 流媒体播放</p>
             </div>
           </div>
 
@@ -412,7 +378,7 @@ function App() {
             {uploadTab === 'url' && (
               <div>
                 <p className="text-sm text-gray-500 mb-3">
-                支持 HTTP/HTTPS 直链和阿里云 OSS 地址，流式读取不占本地空间
+                  支持 HTTP/HTTPS 直链和阿里云 OSS 地址，流式读取不占本地空间
                 </p>
                 <div className="space-y-3">
                   <div>
