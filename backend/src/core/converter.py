@@ -11,6 +11,9 @@ import threading
 from typing import Callable, Optional, Dict, Any
 from queue import Queue
 
+from .logger import get_logger
+
+logger = get_logger('converter')
 
 # 转码线程数限制：避免占用过多内存导致 OOM
 # 默认使用 CPU 核心数的一半，最少 2 线程，最多 4 线程
@@ -92,8 +95,10 @@ class VideoConverter:
             output_path
         ]
 
+        cmd_str = ' '.join(cmd)
+        logger.info(f"MP4 转码命令: {cmd_str}")
         if log_queue:
-            log_queue.put(f"执行 MP4 转码命令: {' '.join(cmd)}")
+            log_queue.put(f"执行 MP4 转码命令: {cmd_str}")
 
         process = subprocess.Popen(
             cmd,
@@ -216,8 +221,10 @@ class VideoConverter:
             playlist_path
         ]
 
+        cmd_str = ' '.join(cmd)
+        logger.info(f"HLS 转码命令: {cmd_str}")
         if log_queue:
-            log_queue.put(f"执行 HLS 转码命令: {' '.join(cmd)}")
+            log_queue.put(f"执行 HLS 转码命令: {cmd_str}")
 
         process = subprocess.Popen(
             cmd,
@@ -355,6 +362,9 @@ class VideoConverter:
 
         # 输出到 stdout
         cmd += ['-']
+
+        cmd_str = ' '.join(cmd)
+        logger.info(f"实时流命令 [{stream_id}]: {cmd_str}")
 
         process = subprocess.Popen(
             cmd,
