@@ -1,7 +1,7 @@
 
 import { useEffect, useRef, useState, useCallback } from 'react';
 import Hls from 'hls.js';
-import { Loader2, AlertCircle, Film, Zap, HardDrive, SkipForward } from 'lucide-react';
+import { Loader2, AlertCircle, Film, Zap, HardDrive, SkipForward, Timer } from 'lucide-react';
 import type { Video, PlaybackMode } from '../types';
 import { api } from '../services/api';
 import { ProgressBar } from './ProgressBar';
@@ -49,6 +49,7 @@ export function VideoPlayer({ video, playbackMode, onModeChange, onStartTranscod
   const [seekInput, setSeekInput] = useState('');
   const [playStart, setPlayStart] = useState(0);  // 当前播放起始时间（秒）
   const [savingDefault, setSavingDefault] = useState(false);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);  // 转码已用时间（秒）
 
   // 切换视频时，用 default_start_time 作为初始起始时间
   useEffect(() => {
@@ -450,6 +451,40 @@ export function VideoPlayer({ video, playbackMode, onModeChange, onStartTranscod
     return video?.error_message;
   })();
 
+  // 转码秒表：转码进行中时计时
+  useEffect(() => {
+    if (!isTranscoding) {
+      // 不在转码中，重置计时
+      setElapsedSeconds(0);
+      return;
+    }
+
+    // 进入转码状态时开始计时
+    setElapsedSeconds(0);
+    const interval = setInterval(() => {
+      setElapsedSeconds((prev) => prev + 1);
+    }, 1000);
+
+    return () => clearInterval(interval);
+  }, [isTranscoding]);
+
+  // 格式化秒表时间：MM:SS 或 HH:MM:SS
+  const formatElapsed = (seconds: number): string => {
+    const h = Math.floor(seconds / 3600);
+    const m = Math.floor((seconds % 3600) / 60);
+    const s = seconds % 60;
+    const pad = (n: number) => n.toString().padStart(2, '0');
+    return h > 0 ? `${pad(h)}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+  };
+
+  // 估算剩余时间
+  const estimatedRemaining = (() => {
+    if (currentProgress <= 0 || elapsedSeconds <= 0) return null;
+    const totalEstimated = elapsedSeconds / currentProgress;
+    const remaining = Math.max(0, Math.round(totalEstimated - elapsedSeconds));
+    return remaining;
+  })();
+
   // ============================================================
   // 渲染
   // ============================================================
@@ -571,10 +606,21 @@ export function VideoPlayer({ video, playbackMode, onModeChange, onStartTranscod
               <div className="w-full">
                 <ProgressBar progress={currentProgress} status={currentFormatState?.status || video?.status || ''} />
               </div>
-              <p className="text-sm text-gray-400 mt-3">
-                {Math.round(currentProgress * 100)}%
-              </p>
-              <p className="text-xs text-gray-500 mt-1">
+              <div className="flex items-center justify-center gap-4 mt-3">
+                <p className="text-sm text-gray-400">
+                  {Math.round(currentProgress * 100)}%
+                </p>
+                <div className="flex items-center gap-1.5 text-sm text-gray-400 font-mono">
+                  <Timer className="w-4 h-4" />
+                  <span>{formatElapsed(elapsedSeconds)}</span>
+                </div>
+                {estimatedRemaining !== null && estimatedRemaining > 0 && (
+                  <p className="text-sm text-gray-500">
+                    剩余约 {formatElapsed(estimatedRemaining)}
+                  </p>
+                )}
+              </div>
+              <p className="text-xs text-gray-500 mt-2">
                 {currentStatusMessage}
               </p>
             </div>
