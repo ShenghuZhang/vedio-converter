@@ -13,6 +13,8 @@ export type PlaybackMode =
 
 export type VideoStatus =
   | 'uploaded'      // 已上传，待转码
+  | 'idle'          // 未开始转码（单格式状态）
+  | 'queued'        // 排队中
   | 'preparing'     // 准备转码
   | 'transcoding'   // 转码中
   | 'ready'         // 可播放
@@ -62,15 +64,27 @@ export interface VideoListResponse {
 // Transcode - 转码侧类型
 // ============================================================
 
+/** 单种格式的转码状态 */
+export interface FormatTranscodeStatus {
+  status: 'idle' | 'queued' | 'preparing' | 'transcoding' | 'ready' | 'error' | 'cancelled';
+  progress: number;
+  status_message: string;
+  error_message?: string;
+  ready: boolean;
+}
+
 export interface TranscodeStatus {
   video_id: string;
-  status: VideoStatus;
-  progress: number;
+  status: VideoStatus;          // 整体状态（兼容旧字段）
+  progress: number;             // 整体进度（兼容旧字段）
   status_message: string;
   output_format: 'hls' | 'mp4';
   hls_ready: boolean;
   mp4_ready: boolean;
   error_message?: string;
+  // 各自独立的详细状态
+  hls: FormatTranscodeStatus;
+  mp4: FormatTranscodeStatus;
 }
 
 // ============================================================

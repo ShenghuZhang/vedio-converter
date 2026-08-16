@@ -6,7 +6,6 @@
 import os
 import signal
 import subprocess
-import re
 import threading
 from typing import Callable, Optional, Dict, Any
 from queue import Queue
@@ -185,6 +184,7 @@ class VideoConverter:
         """
         转码为 HLS fMP4 (CMAF) 格式
         支持任意拖动秒开的流媒体播放
+        使用 -progress pipe:1 获取可靠的进度信息
         """
         os.makedirs(output_dir, exist_ok=True)
 
@@ -196,6 +196,7 @@ class VideoConverter:
         # 使用 fMP4 (CMAF) 分片格式，浏览器 MSE 兼容性更好
         # -pix_fmt yuv420p 确保浏览器兼容（大多数浏览器只支持 4:2:0 采样）
         # -profile:v high -level 4.0 确保 H.264 High profile
+        # -progress pipe:1 -nostats 让进度信息以 key=value 格式输出到 stdout，解析更可靠
         cmd = [
             'ffmpeg',
             '-i', input_path,
@@ -218,6 +219,8 @@ class VideoConverter:
             '-hls_segment_type', 'fmp4',    # 使用 fMP4 分片（CMAF），浏览器兼容性更好
             '-hls_fmp4_init_filename', 'init.mp4',
             '-movflags', '+faststart',
+            '-progress', 'pipe:1',
+            '-nostats',
             playlist_path
         ]
 
@@ -229,35 +232,55 @@ class VideoConverter:
         process = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=subprocess.PIPE,  # stderr 单独拿，避免干扰进度解析
+            bufsize=1,
             universal_newlines=True,
-            bufsize=1
         )
         self._running_processes[task_id] = process
 
-        # 进度解析正则
-        time_pattern = re.compile(r'time=(\d{2}):(\d{2}):(\d{2})\.(\d{2})')
+        out_time_ms = 0
 
-        def read_output():
+        def read_progress():
+            """读取 -progress 输出的 key=value 进度信息"""
+            nonlocal out_time_ms
             try:
                 for line in process.stdout:
-                    if log_queue:
-                        log_queue.put(line.rstrip())
-                    if progress_callback and duration > 0:
-                        match = time_pattern.search(line)
-                        if match:
-                            h, m, s, ms = map(int, match.groups())
-                            current_time = h * 3600 + m * 60 + s + ms / 100
-                            progress = min(current_time / duration, 1.0)
-                            progress_callback(progress, f"HLS 转码中: {progress:.1%}")
+                    line = line.strip()
+                    if not line:
+                        continue
+                    if '=' in line:
+                        key, val = line.split('=', 1)
+                        if key == 'out_time_ms':
+                            try:
+                                out_time_ms = int(val)
+                            except ValueError:
+                                continue
+                        elif key == 'progress' and val == 'continue':
+                            # 每收到一个 continue 就更新一次进度
+                            if progress_callback and duration > 0:
+                                current_time = out_time_ms / 1_000_000.0  # 微秒 → 秒
+                                progress = min(current_time / duration, 1.0)
+                                progress_callback(progress, f"HLS 转码中: {progress:.1%}")
             except Exception:
                 pass
 
-        reader_thread = threading.Thread(target=read_output, daemon=True)
-        reader_thread.start()
+        def read_stderr():
+            """读取 stderr 日志（用于调试）"""
+            try:
+                for line in process.stderr:
+                    if log_queue:
+                        log_queue.put(line.rstrip())
+            except Exception:
+                pass
+
+        progress_thread = threading.Thread(target=read_progress, daemon=True)
+        stderr_thread = threading.Thread(target=read_stderr, daemon=True)
+        progress_thread.start()
+        stderr_thread.start()
 
         process.wait()
-        reader_thread.join(timeout=5)
+        progress_thread.join(timeout=5)
+        stderr_thread.join(timeout=5)
 
         if task_id in self._running_processes:
             del self._running_processes[task_id]
@@ -268,6 +291,7 @@ class VideoConverter:
         if not success:
             error_msg = self._format_error_message(process.returncode, "HLS 转码")
 
+        # 确保结束时进度为 100%
         if success and progress_callback:
             progress_callback(1.0, "HLS 转码完成")
 

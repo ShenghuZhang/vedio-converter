@@ -391,15 +391,64 @@ export function VideoPlayer({ video, playbackMode, onModeChange, onStartTranscod
 
   // 当前模式是否为缓存模式（需要等转码）
   const isCachedMode = playbackMode === 'hls_cached' || playbackMode === 'mp4_cached';
+
+  // 当前模式对应的格式
+  const currentFormat = playbackMode === 'mp4_cached' ? 'mp4' : 'hls';
+
+  // 获取当前格式的详细转码状态（如果有）
+  const currentFormatState = video
+    ? (video as any)[currentFormat] as { status: string; progress: number; status_message: string; ready: boolean; error_message?: string } | undefined
+    : undefined;
+
   // 缓存模式下是否已就绪；实时流模式直接就绪
   const isReady = (() => {
     if (!isCachedMode) return true;
+    // 优先用详细状态字段
+    if (currentFormatState) return currentFormatState.ready;
+    // 回退到旧字段
     if (playbackMode === 'hls_cached') return video?.hls_ready ?? false;
     if (playbackMode === 'mp4_cached') return video?.mp4_ready ?? false;
     return false;
   })();
 
-  const isError = video?.status === 'error';
+  // 当前格式是否正在转码中（排队中、准备中、转码中都算）
+  const isTranscoding = (() => {
+    if (!isCachedMode || !video) return false;
+    if (currentFormatState) {
+      return currentFormatState.status === 'transcoding'
+        || currentFormatState.status === 'preparing'
+        || currentFormatState.status === 'queued';
+    }
+    // 回退到整体状态判断（注意：整体状态可能是另一种格式的转码状态，这里作为兜底）
+    return video.status === 'transcoding'
+      || video.status === 'preparing'
+      || video.status === 'queued';
+  })();
+
+  // 当前格式的进度
+  const currentProgress = (() => {
+    if (currentFormatState) return currentFormatState.progress;
+    return video?.progress ?? 0;
+  })();
+
+  // 当前格式的状态消息
+  const currentStatusMessage = (() => {
+    if (currentFormatState) return currentFormatState.status_message;
+    return video?.status_message ?? '';
+  })();
+
+  // 当前格式是否错误
+  const isError = (() => {
+    if (!isCachedMode || !video) return false;
+    if (currentFormatState) return currentFormatState.status === 'error';
+    return video.status === 'error';
+  })();
+
+  // 当前格式的错误消息
+  const currentErrorMessage = (() => {
+    if (currentFormatState && currentFormatState.error_message) return currentFormatState.error_message;
+    return video?.error_message;
+  })();
 
   // ============================================================
   // 渲染
@@ -501,8 +550,7 @@ export function VideoPlayer({ video, playbackMode, onModeChange, onStartTranscod
       {/* 播放区域 */}
       <div className="flex-1 flex items-center justify-center relative">
         {/* 缓存模式：转码中状态 */}
-        {isCachedMode && !isReady && !isError &&
-          (video.status === 'transcoding' || video.status === 'preparing') && (
+        {isCachedMode && !isReady && !isError && isTranscoding && (
           <div className="absolute inset-0 flex items-center justify-center z-10 bg-black/60">
             <div className="text-center text-white px-8 max-w-md">
               {/* 呼吸灯效果的图标 */}
@@ -521,18 +569,20 @@ export function VideoPlayer({ video, playbackMode, onModeChange, onStartTranscod
                   : '转码完成后可播放和下载，可随时切换到其他模式'}
               </p>
               <div className="w-full">
-                <ProgressBar progress={video.progress} status={video.status} />
+                <ProgressBar progress={currentProgress} status={currentFormatState?.status || video?.status || ''} />
               </div>
               <p className="text-sm text-gray-400 mt-3">
-                {Math.round(video.progress * 100)}%
+                {Math.round(currentProgress * 100)}%
+              </p>
+              <p className="text-xs text-gray-500 mt-1">
+                {currentStatusMessage}
               </p>
             </div>
           </div>
         )}
 
         {/* 缓存模式：待转码状态（用户手动点击开始） */}
-        {isCachedMode && !isReady && !isError &&
-          video.status !== 'transcoding' && video.status !== 'preparing' && (
+        {isCachedMode && !isReady && !isError && !isTranscoding && (
           <div className="absolute inset-0 flex items-center justify-center z-10 bg-black/60">
             <div className="text-center text-white px-8 max-w-md">
               <div className="w-16 h-16 mx-auto mb-4 flex items-center justify-center bg-gray-700/50 rounded-full">
@@ -547,12 +597,12 @@ export function VideoPlayer({ video, playbackMode, onModeChange, onStartTranscod
                   : '转码完成后可播放和下载'}
               </p>
               {/* 如果另一种格式已就绪，提示可以切换 */}
-              {(playbackMode === 'hls_cached' && video.mp4_ready) && (
+              {(playbackMode === 'hls_cached' && video?.mp4_ready) && (
                 <p className="text-sm text-green-400 mb-5">
                   （MP4 已转好，可切换到 MP4 缓存直接播放）
                 </p>
               )}
-              {(playbackMode === 'mp4_cached' && video.hls_ready) && (
+              {(playbackMode === 'mp4_cached' && video?.hls_ready) && (
                 <p className="text-sm text-green-400 mb-5">
                   （HLS 已转好，可切换到 HLS 缓存直接播放）
                 </p>
@@ -576,7 +626,7 @@ export function VideoPlayer({ video, playbackMode, onModeChange, onStartTranscod
               <AlertCircle className="w-12 h-12 mx-auto mb-4 text-red-500" />
               <p className="text-xl font-medium mb-2">转码失败</p>
               <p className="text-sm text-gray-400 mb-6">
-                {video.error_message || '未知错误'}
+                {currentErrorMessage || '未知错误'}
               </p>
               {onRetry && (
                 <button

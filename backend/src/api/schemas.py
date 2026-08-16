@@ -59,16 +59,28 @@ class UpdateDefaultStartTimeRequest(BaseModel):
 # Transcode API - 转码侧模型
 # ============================================================
 
+class FormatState(BaseModel):
+    """单种格式的转码状态"""
+    status: str                     # idle / queued / preparing / transcoding / ready / error / cancelled
+    progress: float = 0.0
+    status_message: str = ""
+    error_message: Optional[str] = None
+    ready: bool = False
+
+
 class TranscodeStatusResponse(BaseModel):
-    """转码状态/进度响应"""
+    """转码状态/进度响应 - HLS 和 MP4 各自独立"""
     video_id: str
-    status: str                     # uploaded / preparing / transcoding / ready / error
-    progress: float                 # 0.0 ~ 1.0
+    status: str                     # 整体状态（兼容旧字段，取正在转码的格式状态）
+    progress: float                 # 整体进度（兼容旧字段）
     status_message: str
-    output_format: str = 'hls'      # 正在转码/已完成的格式: hls / mp4
+    output_format: str = 'hls'      # 兼容旧字段
     hls_ready: bool
     mp4_ready: bool = False
     error_message: Optional[str] = None
+    # 各自独立的详细状态
+    hls: FormatState
+    mp4: FormatState
 
 
 class MessageResponse(BaseModel):

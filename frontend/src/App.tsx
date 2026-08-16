@@ -59,9 +59,31 @@ function App() {
   // 轮询：缓存模式下，针对选中的转码中视频查询进度
   useEffect(() => {
     if (!selectedVideo) return;
-    if (selectedVideo.status !== 'transcoding' && selectedVideo.status !== 'preparing') return;
     // 实时流模式不需要轮询转码进度
     if (playbackMode === 'stream') return;
+
+    // 判断当前播放模式对应的格式是否在转码中（排队中也算）
+    const currentFormat = playbackMode === 'mp4_cached' ? 'mp4' : 'hls';
+    const fmtState = (selectedVideo as any)[currentFormat];
+    let isCurrentFormatTranscoding = false;
+
+    if (fmtState && fmtState.status) {
+      // 有详细状态字段，精确判断
+      isCurrentFormatTranscoding =
+        fmtState.status === 'transcoding' ||
+        fmtState.status === 'preparing' ||
+        fmtState.status === 'queued';
+    } else {
+      // 没有详细状态字段，用整体 status 兜底判断
+      // 注意：整体 status 可能反映的是另一种格式的转码状态，
+      // 但作为兜底仍然启动轮询，第一次轮询后就能拿到准确的详细状态
+      isCurrentFormatTranscoding =
+        selectedVideo.status === 'transcoding' ||
+        selectedVideo.status === 'preparing' ||
+        selectedVideo.status === 'queued';
+    }
+
+    if (!isCurrentFormatTranscoding) return;
 
     const interval = setInterval(async () => {
       try {
@@ -76,7 +98,10 @@ function App() {
           mp4_ready: status.mp4_ready,
           mp4_url: status.mp4_ready ? api.getMp4Url(selectedVideo.id) : selectedVideo.mp4_url,
           error_message: status.error_message,
-        };
+          // 各自独立的详细状态
+          hls: status.hls,
+          mp4: status.mp4,
+        } as any;
         // 同步更新选中视频和列表
         setSelectedVideo(updated);
         setVideos((prev) =>
@@ -88,14 +113,40 @@ function App() {
     }, 1000);
 
     return () => clearInterval(interval);
-  }, [selectedVideo?.id, selectedVideo?.status, playbackMode]);
+  }, [
+    selectedVideo?.id,
+    selectedVideo?.status,
+    playbackMode,
+    (selectedVideo as any)?.hls?.status,
+    (selectedVideo as any)?.mp4?.status,
+  ]);
 
   // 手动触发转码（用户点击开始转码按钮时调用）
   const handleStartTranscode = useCallback(async () => {
     if (!selectedVideo) return;
     const format = playbackMode === 'mp4_cached' ? 'mp4' : 'hls';
     try {
-      await api.startTranscode(selectedVideo.id, format);
+      const status = await api.startTranscode(selectedVideo.id, format);
+      // 立即用返回的转码状态更新 selectedVideo，确保轮询能正确启动
+      const updated = {
+        ...selectedVideo,
+        status: status.status,
+        status_message: status.status_message,
+        progress: status.progress,
+        hls_ready: status.hls_ready,
+        hls_url: status.hls_ready ? api.getHlsUrl(selectedVideo.id) : selectedVideo.hls_url,
+        mp4_ready: status.mp4_ready,
+        mp4_url: status.mp4_ready ? api.getMp4Url(selectedVideo.id) : selectedVideo.mp4_url,
+        error_message: status.error_message,
+        // 各自独立的详细状态
+        hls: status.hls,
+        mp4: status.mp4,
+      } as any;
+      setSelectedVideo(updated);
+      setVideos((prev) =>
+        prev.map((v) => (v.id === selectedVideo.id ? updated : v))
+      );
+      // 同时刷新列表（保持一致性）
       fetchVideos();
     } catch (err) {
       console.error('Failed to start transcode:', err);

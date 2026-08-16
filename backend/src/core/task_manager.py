@@ -1,7 +1,8 @@
 """
 任务管理模块
 管理转码任务队列和状态
-支持按需转码：上传时只检测+生成封面，播放时才触发 HLS 转码
+支持按需转码：上传时只检测+生成封面，播放时才触发转码
+HLS 和 MP4 转码完全独立，各自维护状态、进度和队列
 """
 import uuid
 import threading
@@ -22,14 +23,27 @@ from .context import get_trace_id, set_trace_id
 logger = get_logger('task_manager')
 
 
-class TaskStatus(str, Enum):
-    """任务状态枚举"""
-    UPLOADED = "uploaded"           # 已上传，待转码
-    PREPARING = "preparing"         # 准备转码中
-    TRANSCODING = "transcoding"     # HLS 转码中
-    READY = "ready"                 # 可播放（HLS 已就绪）
-    ERROR = "error"                 # 出错
-    CANCELLED = "cancelled"         # 已取消
+class TranscodeStatus(str, Enum):
+    """单种格式的转码状态枚举"""
+    IDLE = "idle"               # 未开始转码
+    QUEUED = "queued"           # 排队中
+    PREPARING = "preparing"     # 准备转码中
+    TRANSCODING = "transcoding" # 转码中
+    READY = "ready"             # 已就绪
+    ERROR = "error"             # 出错
+    CANCELLED = "cancelled"     # 已取消
+
+
+@dataclass
+class FormatTranscodeState:
+    """单种格式的转码状态"""
+    status: TranscodeStatus = TranscodeStatus.IDLE
+    progress: float = 0.0
+    status_message: str = "未转码"
+    error_message: Optional[str] = None
+    output_path: Optional[str] = None   # hls 目录或 mp4 文件路径
+    ready: bool = False
+    trace_id: Optional[str] = None      # 最后一次操作的 trace_id
 
 
 @dataclass
@@ -40,34 +54,92 @@ class Task:
     original_path: str                    # 本地路径 或 URL 字符串（FFmpeg 原生支持 HTTP 输入）
     source_type: str = 'local'            # 'local' | 'url'
     source_url: Optional[str] = None      # source_type='url' 时的原始 URL
-    status: TaskStatus = TaskStatus.UPLOADED
-    progress: float = 0.0
-    status_message: str = "已上传"
-    error_message: Optional[str] = None
+    status_message: str = "已上传"        # 整体状态描述
     created_at: datetime = field(default_factory=datetime.now)
     updated_at: datetime = field(default_factory=datetime.now)
     video_info: dict = field(default_factory=dict)
     logs: List[str] = field(default_factory=list)
     cover_path: Optional[str] = None     # 封面图路径
-    hls_dir: Optional[str] = None        # HLS 输出目录
-    hls_ready: bool = False              # HLS 是否已就绪
-    mp4_path: Optional[str] = None       # MP4 输出文件路径
-    mp4_ready: bool = False              # MP4 是否已就绪
-    output_format: str = 'hls'           # 当前/上次转码格式: hls / mp4
     default_start_time: float = 0.0      # 默认播放起始时间（秒）
-    trace_id: Optional[str] = None       # 创建时的 trace_id，用于后台线程日志
+    trace_id: Optional[str] = None       # 创建时的 trace_id
+
+    # 两种格式各自独立的转码状态
+    hls: FormatTranscodeState = field(default_factory=FormatTranscodeState)
+    mp4: FormatTranscodeState = field(default_factory=FormatTranscodeState)
+
+    @property
+    def hls_ready(self) -> bool:
+        return self.hls.ready
+
+    @property
+    def mp4_ready(self) -> bool:
+        return self.mp4.ready
+
+    @property
+    def hls_dir(self) -> Optional[str]:
+        return self.hls.output_path if self.hls.ready else None
+
+    @property
+    def mp4_path(self) -> Optional[str]:
+        return self.mp4.output_path if self.mp4.ready else None
+
+    @property
+    def status(self) -> str:
+        """整体状态（兼容旧代码）"""
+        return self._overall_status()
+
+    @property
+    def progress(self) -> float:
+        """整体进度（兼容旧代码）"""
+        return self._overall_progress()
+
+    @property
+    def error_message(self) -> Optional[str]:
+        """整体错误消息（兼容旧代码）"""
+        if self.hls.status == TranscodeStatus.ERROR and self.hls.error_message:
+            return self.hls.error_message
+        if self.mp4.status == TranscodeStatus.ERROR and self.mp4.error_message:
+            return self.mp4.error_message
+        return None
 
     def to_dict(self) -> dict:
         """转换为字典"""
         d = asdict(self)
         d['created_at'] = self.created_at.isoformat()
         d['updated_at'] = self.updated_at.isoformat()
-        d['status'] = self.status.value if hasattr(self.status, 'value') else str(self.status)
+        # 兼容旧字段
+        d['hls_ready'] = self.hls.ready
+        d['mp4_ready'] = self.mp4.ready
+        d['hls_dir'] = self.hls.output_path if self.hls.ready else None
+        d['mp4_path'] = self.mp4.output_path if self.mp4.ready else None
+        # 整体状态：取"最高优先级"的状态（正在转码的优先）
+        d['status'] = self._overall_status()
+        d['progress'] = self._overall_progress()
         return d
+
+    def _overall_status(self) -> str:
+        """整体状态：优先展示正在转码的那个格式的状态"""
+        if self.hls.status in (TranscodeStatus.TRANSCODING, TranscodeStatus.PREPARING, TranscodeStatus.QUEUED):
+            return self.hls.status.value
+        if self.mp4.status in (TranscodeStatus.TRANSCODING, TranscodeStatus.PREPARING, TranscodeStatus.QUEUED):
+            return self.mp4.status.value
+        if self.hls.status == TranscodeStatus.ERROR or self.mp4.status == TranscodeStatus.ERROR:
+            return TranscodeStatus.ERROR.value
+        if self.hls.ready or self.mp4.ready:
+            return TranscodeStatus.READY.value
+        return "uploaded"
+
+    def _overall_progress(self) -> float:
+        """整体进度：取正在转码的那个格式的进度"""
+        if self.hls.status in (TranscodeStatus.TRANSCODING, TranscodeStatus.PREPARING, TranscodeStatus.QUEUED):
+            return self.hls.progress
+        if self.mp4.status in (TranscodeStatus.TRANSCODING, TranscodeStatus.PREPARING, TranscodeStatus.QUEUED):
+            return self.mp4.progress
+        return 1.0 if (self.hls.ready or self.mp4.ready) else 0.0
 
 
 class TaskManager:
-    """任务管理器"""
+    """任务管理器 - HLS 和 MP4 转码独立管理"""
 
     def __init__(self, upload_dir: str, output_dir: str, hls_dir: str):
         self.upload_dir = Path(upload_dir)
@@ -78,7 +150,9 @@ class TaskManager:
         self.hls_dir.mkdir(parents=True, exist_ok=True)
 
         self.tasks: Dict[str, Task] = {}
-        self.transcode_queue: List[str] = []  # HLS 转码等待队列
+        # 两个独立的转码队列
+        self.hls_queue: List[str] = []       # HLS 转码等待队列
+        self.mp4_queue: List[str] = []       # MP4 转码等待队列
 
         self.detector = VideoDetector()
         self.converter = VideoConverter()
@@ -233,19 +307,32 @@ class TaskManager:
             task_hls_dir = self.hls_dir / task_id
             playlist = task_hls_dir / "playlist.m3u8"
             if playlist.exists():
-                self._update_task(
+                self._update_format_state(
                     task_id,
-                    hls_dir=str(task_hls_dir),
-                    hls_ready=True,
-                    status=TaskStatus.READY,
-                    status_message="可播放（缓存）"
+                    'hls',
+                    status=TranscodeStatus.READY,
+                    ready=True,
+                    output_path=str(task_hls_dir),
+                    progress=1.0,
+                    status_message="HLS 就绪（缓存）"
                 )
-                return
+
+            # 4. 检查 MP4 缓存是否已存在
+            mp4_file = self.output_dir / f"{task_id}.mp4"
+            if mp4_file.exists():
+                self._update_format_state(
+                    task_id,
+                    'mp4',
+                    status=TranscodeStatus.READY,
+                    ready=True,
+                    output_path=str(mp4_file),
+                    progress=1.0,
+                    status_message="MP4 就绪（缓存）"
+                )
 
             # 准备完成，等待用户点击播放
             self._update_task(
                 task_id,
-                status=TaskStatus.UPLOADED,
                 status_message="点击播放开始转码"
             )
 
@@ -262,7 +349,18 @@ class TaskManager:
             logger.error(f"任务准备失败: {task_id}, {e}")
             self._update_task(
                 task_id,
-                status=TaskStatus.ERROR,
+                status_message="准备失败",
+            )
+            # 两种格式都标记为错误
+            self._update_format_state(
+                task_id, 'hls',
+                status=TranscodeStatus.ERROR,
+                status_message="准备失败",
+                error_message=str(e)
+            )
+            self._update_format_state(
+                task_id, 'mp4',
+                status=TranscodeStatus.ERROR,
                 status_message="准备失败",
                 error_message=str(e)
             )
@@ -275,8 +373,9 @@ class TaskManager:
         触发转码（用户点击播放时调用）
         output_format: 'hls' 或 'mp4'
         - 如果对应格式已就绪，直接返回
-        - 如果正在转码，直接返回
-        - 否则加入转码队列
+        - 如果对应格式正在转码，直接返回
+        - 否则加入对应格式的转码队列
+        两种格式完全独立，互不影响
         """
         if output_format not in ('hls', 'mp4'):
             raise ValueError(f"Invalid output_format: {output_format}")
@@ -286,30 +385,32 @@ class TaskManager:
             if not task:
                 raise ValueError(f"Task {task_id} not found")
 
+            state = task.hls if output_format == 'hls' else task.mp4
+            queue = self.hls_queue if output_format == 'hls' else self.mp4_queue
+
             # 对应格式已就绪，直接返回
-            if output_format == 'hls' and task.hls_ready:
-                logger.debug(f"转码已就绪，跳过: {task_id}, format={output_format}")
-                return task
-            if output_format == 'mp4' and task.mp4_ready:
-                logger.debug(f"转码已就绪，跳过: {task_id}, format={output_format}")
+            if state.ready:
+                logger.debug(f"{output_format} 转码已就绪，跳过: {task_id}")
                 return task
 
-            # 正在转码或排队中，直接返回
-            if task.status in [TaskStatus.TRANSCODING, TaskStatus.PREPARING]:
-                logger.debug(f"转码进行中，跳过: {task_id}, format={output_format}")
+            # 对应格式正在转码或排队中，直接返回
+            if state.status in (TranscodeStatus.TRANSCODING, TranscodeStatus.PREPARING, TranscodeStatus.QUEUED):
+                logger.debug(f"{output_format} 转码进行中，跳过: {task_id}")
                 return task
 
-            # 加入转码队列
-            if task_id not in self.transcode_queue:
-                self.transcode_queue.append(task_id)
-                logger.info(f"加入转码队列: {task_id}, format={output_format}, queue_size={len(self.transcode_queue)}")
+            # 加入对应格式的转码队列
+            if task_id not in queue:
+                queue.append(task_id)
+                logger.info(f"加入 {output_format} 转码队列: {task_id}, queue_size={len(queue)}")
 
-            self._update_task_locked(
+            trace_id = get_trace_id()
+            self._update_format_state_locked(
                 task,
-                status=TaskStatus.PREPARING,
+                output_format,
+                status=TranscodeStatus.QUEUED,
                 status_message="等待转码...",
-                output_format=output_format,
                 progress=0.0,
+                trace_id=trace_id,
             )
 
         # 启动工作线程
@@ -338,12 +439,16 @@ class TaskManager:
                 logger.warning(f"删除任务失败: 任务不存在 {task_id}")
                 return False
 
-            # 取消正在进行的转码
-            if task.status in [TaskStatus.TRANSCODING, TaskStatus.PREPARING]:
+            # 取消正在进行的转码（两种格式都要取消）
+            is_transcoding = (
+                task.hls.status in (TranscodeStatus.TRANSCODING, TranscodeStatus.PREPARING, TranscodeStatus.QUEUED) or
+                task.mp4.status in (TranscodeStatus.TRANSCODING, TranscodeStatus.PREPARING, TranscodeStatus.QUEUED)
+            )
+            if is_transcoding:
                 logger.info(f"取消正在进行的转码: {task_id}")
                 self.converter.cancel(task_id)
-                task.status = TaskStatus.CANCELLED
-                task.status_message = "已取消"
+                task.hls.status = TranscodeStatus.CANCELLED
+                task.mp4.status = TranscodeStatus.CANCELLED
 
             # 删除原始文件（仅本地文件）
             if task.source_type == 'local':
@@ -362,8 +467,8 @@ class TaskManager:
 
             # 删除 HLS 目录
             try:
-                if task.hls_dir and Path(task.hls_dir).exists():
-                    shutil.rmtree(task.hls_dir)
+                if task.hls.output_path and Path(task.hls.output_path).exists():
+                    shutil.rmtree(task.hls.output_path)
             except Exception:
                 pass
 
@@ -377,15 +482,22 @@ class TaskManager:
 
             # 删除 MP4 文件
             try:
+                if task.mp4.output_path and Path(task.mp4.output_path).exists():
+                    Path(task.mp4.output_path).unlink()
+            except Exception:
+                pass
+            try:
                 mp4_file = self.output_dir / f"{task_id}.mp4"
                 if mp4_file.exists():
                     mp4_file.unlink()
             except Exception:
                 pass
 
-            # 从队列移除
-            if task_id in self.transcode_queue:
-                self.transcode_queue.remove(task_id)
+            # 从两个队列移除
+            if task_id in self.hls_queue:
+                self.hls_queue.remove(task_id)
+            if task_id in self.mp4_queue:
+                self.mp4_queue.remove(task_id)
             if task_id in self._log_queues:
                 del self._log_queues[task_id]
 
@@ -414,34 +526,51 @@ class TaskManager:
             setattr(task, key, value)
         task.updated_at = datetime.now()
 
+    def _update_format_state(self, task_id: str, fmt: str, **kwargs):
+        """更新指定格式的转码状态（线程安全）"""
+        with self._lock:
+            task = self.tasks.get(task_id)
+            if task:
+                self._update_format_state_locked(task, fmt, **kwargs)
+
+    def _update_format_state_locked(self, task: Task, fmt: str, **kwargs):
+        """更新指定格式的转码状态（调用方需持有锁）"""
+        state = task.hls if fmt == 'hls' else task.mp4
+        for key, value in kwargs.items():
+            setattr(state, key, value)
+        task.updated_at = datetime.now()
+
     def _worker_loop(self):
-        """工作线程主循环 - 处理 HLS 转码队列"""
+        """工作线程主循环 - 轮询处理 HLS 和 MP4 两个转码队列"""
         while self._running:
             task_id = None
+            fmt = None
             task = None
 
             with self._lock:
-                if self.transcode_queue:
-                    task_id = self.transcode_queue.pop(0)
+                # 优先从 HLS 队列取（公平起见，交替取也可以，这里简单实现：有就取）
+                if self.hls_queue:
+                    task_id = self.hls_queue.pop(0)
+                    fmt = 'hls'
+                elif self.mp4_queue:
+                    task_id = self.mp4_queue.pop(0)
+                    fmt = 'mp4'
+
+                if task_id:
                     task = self.tasks.get(task_id)
 
-            if task_id and task:
-                # 用 task 中保存的 trace_id（可能是创建时的，也可能是上次操作的）
-                trace_id = task.trace_id or get_trace_id()
+            if task_id and task and fmt:
+                state = task.hls if fmt == 'hls' else task.mp4
+                trace_id = state.trace_id or task.trace_id or get_trace_id()
                 set_trace_id(trace_id)
-                self._process_transcode(task_id)
+                logger.info(f"开始处理 {fmt} 转码任务: {task_id}")
+                self._process_transcode(task_id, fmt)
             else:
                 time.sleep(0.5)
 
-    def _process_transcode(self, task_id: str):
-        """处理单个转码任务（根据 output_format 分发）"""
-        task = self.tasks.get(task_id)
-        if not task:
-            return
-
-        output_format = task.output_format or 'hls'
-
-        if output_format == 'mp4':
+    def _process_transcode(self, task_id: str, fmt: str):
+        """处理单个转码任务（根据格式分发）"""
+        if fmt == 'mp4':
             self._process_mp4_transcode(task_id)
         else:
             self._process_hls_transcode(task_id)
@@ -459,26 +588,26 @@ class TaskManager:
             # 检查缓存
             playlist_path = Path(task_hls_dir) / "playlist.m3u8"
             if playlist_path.exists():
-                self._update_task(
-                    task_id,
-                    status=TaskStatus.READY,
-                    hls_ready=True,
-                    hls_dir=task_hls_dir,
+                self._update_format_state(
+                    task_id, 'hls',
+                    status=TranscodeStatus.READY,
+                    ready=True,
+                    output_path=task_hls_dir,
                     progress=1.0,
-                    status_message="可播放（缓存命中）"
+                    status_message="HLS 就绪（缓存命中）"
                 )
                 return
 
             # 开始转码
-            self._update_task(
-                task_id,
-                status=TaskStatus.TRANSCODING,
+            self._update_format_state(
+                task_id, 'hls',
+                status=TranscodeStatus.TRANSCODING,
                 status_message="正在转码为 HLS..."
             )
 
             def progress_callback(progress: float, message: str):
-                self._update_task(
-                    task_id,
+                self._update_format_state(
+                    task_id, 'hls',
                     progress=progress,
                     status_message=message
                 )
@@ -494,13 +623,13 @@ class TaskManager:
 
             if result['success']:
                 logger.info(f"HLS 转码完成: {task_id}")
-                self._update_task(
-                    task_id,
-                    status=TaskStatus.READY,
-                    hls_ready=True,
-                    hls_dir=task_hls_dir,
+                self._update_format_state(
+                    task_id, 'hls',
+                    status=TranscodeStatus.READY,
+                    ready=True,
+                    output_path=task_hls_dir,
                     progress=1.0,
-                    status_message="可播放"
+                    status_message="HLS 就绪"
                 )
                 # 钩子回调：HLS 转码完成
                 if self._on_transcode_done:
@@ -511,19 +640,19 @@ class TaskManager:
             else:
                 err_msg = result.get('error_message') or f"FFmpeg 返回码: {result['returncode']}"
                 logger.error(f"HLS 转码失败: {task_id}, {err_msg}")
-                self._update_task(
-                    task_id,
-                    status=TaskStatus.ERROR,
-                    status_message="转码失败",
+                self._update_format_state(
+                    task_id, 'hls',
+                    status=TranscodeStatus.ERROR,
+                    status_message="HLS 转码失败",
                     error_message=err_msg
                 )
 
         except Exception as e:
             logger.exception(f"HLS 转码异常: {task_id}, {e}")
-            self._update_task(
-                task_id,
-                status=TaskStatus.ERROR,
-                status_message="转码出错",
+            self._update_format_state(
+                task_id, 'hls',
+                status=TranscodeStatus.ERROR,
+                status_message="HLS 转码出错",
                 error_message=str(e)
             )
 
@@ -539,20 +668,20 @@ class TaskManager:
         try:
             # 检查缓存
             if Path(output_path).exists():
-                self._update_task(
-                    task_id,
-                    status=TaskStatus.READY,
-                    mp4_ready=True,
-                    mp4_path=output_path,
+                self._update_format_state(
+                    task_id, 'mp4',
+                    status=TranscodeStatus.READY,
+                    ready=True,
+                    output_path=output_path,
                     progress=1.0,
                     status_message="MP4 就绪（缓存命中）"
                 )
                 return
 
             # 开始转码
-            self._update_task(
-                task_id,
-                status=TaskStatus.TRANSCODING,
+            self._update_format_state(
+                task_id, 'mp4',
+                status=TranscodeStatus.TRANSCODING,
                 status_message="正在转码为 MP4..."
             )
 
@@ -561,8 +690,8 @@ class TaskManager:
                 display_message = message
                 if progress >= 0.99 and progress < 1.0:
                     display_message = "转码完成，处理文件中..."
-                self._update_task(
-                    task_id,
+                self._update_format_state(
+                    task_id, 'mp4',
                     progress=progress,
                     status_message=display_message,
                 )
@@ -577,11 +706,11 @@ class TaskManager:
 
             if result['success']:
                 logger.info(f"MP4 转码完成: {task_id}")
-                self._update_task(
-                    task_id,
-                    status=TaskStatus.READY,
-                    mp4_ready=True,
-                    mp4_path=output_path,
+                self._update_format_state(
+                    task_id, 'mp4',
+                    status=TranscodeStatus.READY,
+                    ready=True,
+                    output_path=output_path,
                     progress=1.0,
                     status_message="MP4 就绪"
                 )
@@ -594,18 +723,18 @@ class TaskManager:
             else:
                 err_msg = result.get('error_message') or f"FFmpeg 返回码: {result['returncode']}"
                 logger.error(f"MP4 转码失败: {task_id}, {err_msg}")
-                self._update_task(
-                    task_id,
-                    status=TaskStatus.ERROR,
+                self._update_format_state(
+                    task_id, 'mp4',
+                    status=TranscodeStatus.ERROR,
                     status_message="MP4 转码失败",
                     error_message=err_msg
                 )
 
         except Exception as e:
             logger.exception(f"MP4 转码异常: {task_id}, {e}")
-            self._update_task(
-                task_id,
-                status=TaskStatus.ERROR,
+            self._update_format_state(
+                task_id, 'mp4',
+                status=TranscodeStatus.ERROR,
                 status_message="MP4 转码出错",
                 error_message=str(e)
             )
